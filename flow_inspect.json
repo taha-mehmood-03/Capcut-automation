@@ -1,0 +1,136 @@
+{
+ "buttons": [
+  {
+   "label": "",
+   "text": "arrow_back\nGo Back",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "more_vert\nMore options",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "search\nSearch",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "filter_list\nSort & Filter",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "add\nAdd Media",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "help\nProduct Help",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "settings_2\nView Settings",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "more_vert\nMore",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "PRO",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "dashboard\nAll Media",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "accessibility_new\nCharacters",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "movie\nView scenes",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "apps_spark_2\nTools",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "delete\nView Trash",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "left_panel_close\nCollapse",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "add_2\nCreate",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "Agent",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "🍌 Nano Banana 2\ncrop_16_9\n1x",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "arrow_forward\nCreate",
+   "disabled": false,
+   "title": ""
+  },
+  {
+   "label": "",
+   "text": "close\nClear prompt",
+   "disabled": false,
+   "title": ""
+  }
+ ],
+ "inputs": [
+  {
+   "tag": "DIV",
+   "ph": "",
+   "label": ""
+  },
+  {
+   "tag": "TEXTAREA",
+   "ph": "",
+   "label": ""
+  }
+ ]
+}

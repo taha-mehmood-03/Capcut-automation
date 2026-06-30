@@ -1,0 +1,93 @@
+VIDEO_TITLE: World's Most Dangerous Snakes Ranked
+VOICE: Enceladus
+TOTAL_MINUTES: 8
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 01
+CHAPTER_NAME: intro
+CHAPTER_TEXT: You are about to meet seven snakes that can end a human life. Some do it in minutes. Others give you hours, but the pain makes you wish they hadn't. These are not the biggest snakes or the most aggressive. They are the most lethal, ranked by how fast and how often they kill. Welcome to Scales and Tails.
+[CHAPTER_END]
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 02
+CHAPTER_NAME: how_we_rank_danger
+CHAPTER_TEXT: How We Rank Danger. Before the list begins, you need to know how we rank these animals. We look at three things. First, venom potency, measured by the LD50 test. The lower the number, the deadlier the venom. Second, venom yield, how much venom the snake delivers in a single bite. And third, human encounter rate, because a deadly snake that lives far from humans is less dangerous than a mildly venomous one that lives in rice paddies.
+[CHAPTER_END]
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 03
+CHAPTER_NAME: king_cobra
+CHAPTER_TEXT: Number Seven. The King Cobra. The longest venomous snake on Earth, reaching eighteen feet. Its venom is not the most toxic on this list, but it delivers an enormous amount in a single bite. Enough to kill an elephant. The king cobra is also one of the few snakes intelligent enough to build a nest and guard its eggs. If you stumble onto that nest, you are in serious trouble.
+[CHAPTER_END]
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 04
+CHAPTER_NAME: saw_scaled_viper
+CHAPTER_TEXT: Number Six. The Saw-Scaled Viper. This small snake, barely two feet long, is responsible for more human deaths than any other snake species on the planet. It lives across the Middle East, India, and parts of Africa, in exactly the places where people walk barefoot and sleep on the ground. When threatened, it rubs its coils together to produce a sizzling warning sound. If you hear that sound, do not take another step.
+[CHAPTER_END]
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 05
+CHAPTER_NAME: black_mamba
+CHAPTER_TEXT: Number Five. The Black Mamba. The fastest snake in the world, capable of moving at twelve miles per hour. Its venom is a potent neurotoxin that can kill a human in under six hours without treatment. But what makes the black mamba truly terrifying is its temperament. Unlike most snakes that flee from humans, the black mamba will sometimes chase. And it does not bite once. It strikes repeatedly, injecting massive amounts of venom with each bite.
+[CHAPTER_END]
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 06
+CHAPTER_NAME: eastern_brown_snake
+CHAPTER_TEXT: Number Four. The Eastern Brown Snake. Australia's most dangerous snake, and the second most venomous land snake in the world. It is fast, aggressive when cornered, and unfortunately loves to live near farms and suburban areas. Its venom causes progressive paralysis and uncontrollable bleeding. The terrifying part is that the bite is almost painless, so victims sometimes do not realize they have been bitten until symptoms begin.
+[CHAPTER_END]
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 07
+CHAPTER_NAME: inland_taipan_outro
+CHAPTER_TEXT: Number One. The Inland Taipan. The most venomous snake ever discovered. A single bite contains enough venom to kill one hundred adult humans, or two hundred and fifty thousand mice. Its venom is a cocktail of neurotoxins, hemotoxins, and myotoxins that attacks the nervous system, blood, and muscles simultaneously. The only reason the inland taipan is not the deadliest snake in terms of human kills is that it lives in remote Australian outback where almost no one goes. But make no mistake. Drop for drop, this is the most lethal venom on Earth. And that concludes our list. Thank you for watching Scales and Tails. If you learned something, subscribe and hit the bell. We will see you in the next one.
+[CHAPTER_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 001
+TIMESTAMP: 0:00-0:07
+IMAGE_PROMPT: A dramatic wide shot of seven different venomous snakes arranged on dark volcanic rock, each coiled and ready to strike, lit by harsh side lighting with deep shadows, photorealistic National Geographic style, 8K detail
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 002
+TIMESTAMP: 0:07-0:14
+IMAGE_PROMPT: Extreme close-up of a black mamba with its mouth wide open showing glistening fangs against a blurred savanna background, droplets of venom visible, dramatic macro photography with shallow depth of field
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 003
+TIMESTAMP: 0:14-0:21
+IMAGE_PROMPT: A scientific infographic-style image showing a venom potency comparison chart with test tubes of different colored venoms, dark laboratory background, clean modern design with dramatic lighting
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 004
+TIMESTAMP: 0:21-0:28
+IMAGE_PROMPT: A massive king cobra rearing up to full height in a dense Southeast Asian jungle, hood fully spread, eye-level perspective making the viewer feel small, cinematic lighting through jungle canopy, photorealistic
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 005
+TIMESTAMP: 0:28-0:35
+IMAGE_PROMPT: A tiny saw-scaled viper coiled on cracked desert earth at sunset, its scales creating a distinctive zigzag pattern, golden hour lighting casting long shadows, shot from ground level in documentary style
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 006
+TIMESTAMP: 0:35-0:42
+IMAGE_PROMPT: A black mamba in full strike position, body elevated off the ground in an S-curve, moving at speed through dry African grassland, motion blur on the background, dramatic action photography style
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 007
+TIMESTAMP: 0:42-0:49
+IMAGE_PROMPT: An eastern brown snake slithering through tall grass near an Australian farmhouse, warm afternoon light, the snake's scales gleaming with an olive-brown iridescence, photorealistic wildlife photography
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 008
+TIMESTAMP: 0:49-0:56
+IMAGE_PROMPT: An inland taipan in the red Australian outback desert, the most venomous snake in the world, olive-colored scales contrasting against rust-red earth, wide cinematic landscape shot, golden hour, photorealistic
+[IMAGE_END]
