@@ -1,4 +1,4 @@
-﻿"""Quick test: generate TTS for Chapter 1 only and save to output/ep3/voice/"""
+"""Quick test: generate TTS for Chapter 1 only and save to output/ep3/voice/"""
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
@@ -8,8 +8,8 @@ from core.logger import AgentLogger as Logger
 from core.parser import parse_input_file
 from core.progress import ProgressTracker
 
-# Import TTS functions from agent
-from agent import generate_chapter_audio
+# Import TTS functions from voice node
+from agents.nodes.voice import _generate_chapter_audio as generate_chapter_audio
 
 
 class _Args:
@@ -44,9 +44,11 @@ def main():
     logger.info(f"Voice: {_Args.voice}  Model: {config.GEMINI_TTS_MODEL}")
     logger.info(f"Text preview: {ch1['text'][:120]}...")
 
+    tts_model   = meta.get("tts_model", config.GEMINI_TTS_MODEL)
+    voice_name  = meta.get("voice", config.VOICE_NAME)
+
     result = generate_chapter_audio(
-        ch1, voice_dir, progress,
-        tts_style_prompt, _Args(), logger,
+        ch1, voice_dir, progress, logger, tts_model, voice_name
     )
 
     if result:

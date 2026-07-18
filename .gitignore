@@ -1,6 +1,8 @@
 .env
 calibration.json
 browser_profile/
+browser_profile_*/
+browser_profile_ai_studio*/
 output/
 __pycache__/
 *.pyc
@@ -11,3 +13,9 @@ dist/
 build/
 .venv/
 venv/
+*.db
+*.db.bak*
+templates/_uploaded_input.txt
+flow_*_inspect.json
+.claude/
+agent.lock

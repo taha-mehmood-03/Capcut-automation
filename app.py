@@ -1,330 +1,182 @@
-import sys, subprocess, json
+import os, sys, subprocess, json, re, time
 from pathlib import Path
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).parent))
 import config
+from core import identity
 from core.parser import parse_input_file
 from core.progress import ProgressTracker
+from ui.phase_tracker import render_phase_tracker
+from ui.approval_panel import render_approval_panel
+from styles import CSS
+
+def get_current_phase(log_path: Path) -> str:
+    if not log_path.exists():
+        return "parse"
+    try:
+        content = log_path.read_text(encoding="utf-8")
+        # Find the last occurrence of "[NODE] Entered " or finish message
+        lines = content.splitlines()
+        for line in reversed(lines):
+            if "[NODE] Entered " in line:
+                node = line.split("[NODE] Entered ")[1].strip()
+                if "parse" in node: return "parse"
+                if "voice" in node: return "voice"
+                if "image" in node: return "images"
+                if "transcribe" in node: return "transcribe"
+                if "align" in node: return "align"
+                if "plan" in node: return "plan"
+                if "build" in node: return "build"
+                if "report" in node: return "done"
+        if "Agent process completed" in content:
+            return "done"
+    except Exception:
+        pass
+    return "parse"
+
+
+# Node name -> (emoji, human headline) shown as the live status banner.
+# Ordered roughly by pipeline sequence; matched by substring against the most
+# recent "[NODE] Entered <name>" line, so retry/wait/verify variants of a
+# node (e.g. voice_retry_node, image_verify_node) fall under the same headline.
+_STATUS_HEADLINES = [
+    ("parse_node",         ("📄", "Parsing input file...")),
+    ("route_node",         ("🧭", "Routing pipeline phases...")),
+    ("voice_retry_node",   ("🔁", "Retrying failed voiceovers...")),
+    ("voice_node",         ("🎙️", "Generating voiceovers...")),
+    ("image_retry_node",   ("🔁", "Retrying failed images...")),
+    ("image_verify_node",  ("🔎", "Verifying generated images...")),
+    ("image_node",         ("🖼️", "Generating images...")),
+    ("transcribe_node",    ("🎤", "Transcribing narration for precise timing...")),
+    ("align_node",         ("📐", "Aligning images to narration timing...")),
+    ("capcut_plan_retry_node", ("🤖", "Senior Editor is revising the edit plan...")),
+    ("capcut_plan_node",   ("🤖", "Senior Editor is planning the edit...")),
+    ("capcut_build_node",  ("🔨", "Building the CapCut project...")),
+    ("report_node",        ("📊", "Writing final report...")),
+]
+
+# Fine-grained "── Voice 3/10: ch 03 ──" / "── Image 12/144: prompt 042 ──"
+# progress lines emitted by voice_node/image_node — surfaced as the detail
+# line under the headline so the status banner reads like a real progress
+# indicator, not just a static phase name.
+_PROGRESS_LINE_RE = re.compile(r"── (Voice|Image) (\d+)/(\d+):\s*(.+?)\s*──")
+
+
+def agent_already_running(episode_root: Path) -> int | None:
+    """PID of a live agent for this episode (via its agent.lock), else None.
+    Prevents launching a second concurrent agent — proven (ep5 logs) to fork
+    the checkpoint thread and trap the pipeline in an endless approval loop."""
+    lock = episode_root / "agent.lock"
+    if not lock.exists():
+        return None
+    try:
+        pid = int(lock.read_text(encoding="utf-8").strip())
+    except Exception:
+        return None
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+        return pid if str(pid) in out else None
+    except Exception:
+        return None
+
+
+def get_status_summary(log_path: Path, plan_file: Path, approved_file: Path) -> dict:
+    """Richer live status than get_current_phase(): a headline + detail line
+    derived from the most recent meaningful log lines, plus explicit
+    paused/done/error flags the UI renders distinct banners for."""
+    result = {"emoji": "⏳", "headline": "Not started yet", "detail": "", "state": "idle"}
+
+    if not log_path.exists():
+        # No log yet, but a plan file is already sitting on disk (earliest
+        # possible paused state, before this process has written anything).
+        if plan_file.exists() and not approved_file.exists():
+            result.update(emoji="⏸️", headline="Paused — awaiting your approval",
+                           detail="Review the EditPlan checklist below, then approve to continue.", state="paused")
+        return result
+
+    try:
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return result
+
+    # Scan from the most recent line backwards and act on whichever relevant
+    # marker (done / error / node-entry) is encountered FIRST — i.e. whichever
+    # actually happened most recently. agent_log.txt accumulates across
+    # multiple separate runs of the same episode (never truncated), so a
+    # naive "does 'completed successfully' appear ANYWHERE in the file" check
+    # would keep reporting an old run's success even after a brand new run
+    # started fresh and hit an error.
+    headline_emoji, headline_text, current_node = "⏳", "Starting up...", None
+    for idx in range(len(lines) - 1, -1, -1):
+        line = lines[idx]
+        if "Agent process completed successfully" in line:
+            result.update(emoji="✅", headline="All done!", detail="Pipeline finished — check the Results tab.", state="done")
+            return result
+        if "Graph execution interrupted by error" in line:
+            last_err = next((l for l in reversed(lines[:idx + 1]) if "[ERROR]" in l), line)
+            result.update(emoji="🛑", headline="Stopped on an error", detail=last_err, state="error")
+            return result
+        if "[NODE] Entered " in line:
+            node = line.split("[NODE] Entered ")[1].strip()
+            if node.startswith("__"):
+                continue  # "__interrupt__" etc. — engine event, keep scanning for a real node
+            current_node = node
+            for key, (emoji, text) in _STATUS_HEADLINES:
+                if key in node:
+                    headline_emoji, headline_text = emoji, text
+                    break
+            break
+
+    # A plan file existing doesn't by itself mean "genuinely paused" — if the
+    # backend detected the checkpoint was stale (e.g. transcript.json was
+    # deleted by hand) it does a full restart, which re-enters earlier nodes
+    # while the STALE edit_plan.json is still sitting on disk until
+    # capcut_plan_node overwrites it. Only report "Paused" when the backend's
+    # own most-recently-entered node is actually the planning step or later
+    # (or we have no log evidence either way yet) — otherwise show what it's
+    # really doing (the headline/detail computed below).
+    plan_stage_or_later = current_node is not None and any(
+        key in current_node for key in
+        ("capcut_plan_node", "capcut_plan_retry_node", "capcut_build_node", "report_node"))
+    if plan_file.exists() and not approved_file.exists() and (current_node is None or plan_stage_or_later):
+        result.update(emoji="⏸️", headline="Paused — awaiting your approval",
+                       detail="Review the EditPlan checklist below, then approve to continue.", state="paused")
+        return result
+
+    detail = ""
+    for line in reversed(lines):
+        m = _PROGRESS_LINE_RE.search(line)
+        if m:
+            kind, i, total, what = m.groups()
+            detail = f"{kind} {i}/{total} — {what}"
+            break
+        if "[WARN]" in line or "[ERROR]" in line:
+            detail = line.split("] ", 2)[-1] if line.count("] ") >= 2 else line
+            break
+
+    result.update(emoji=headline_emoji, headline=headline_text, detail=detail, state="running")
+    return result
 
 # ── Page Configuration ──
 st.set_page_config(
-    page_title="Scales & Tails Studio",
-    page_icon="🐍",
+    page_title="CineFlow Studio",
+    page_icon="🎬",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-# ── Modern CSS Design System ──
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800;900&family=Fira+Code:wght@400;500&display=swap');
+# Inject FontAwesome 6 (link tag is required — @import is CSP-blocked in Streamlit)
+st.markdown(
+    '<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">',
+    unsafe_allow_html=True
+)
 
-/* Core resetting */
-* { font-family: 'Outfit', sans-serif; }
-.stApp { background: #07090e; }
-
-/* Sidebar theme */
-[data-testid="stSidebar"] {
-    background: #0b0e14 !important;
-    border-right: 1px solid rgba(255, 255, 255, 0.05);
-}
-[data-testid="stSidebar"] * { color: #94a3b8 !important; }
-[data-testid="stSidebar"] label { color: #cbd5e1 !important; }
-
-/* Glowing Badge */
-.badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 0.25rem 0.6rem;
-    border-radius: 999px;
-    font-size: 0.68rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-}
-.badge.ok {
-    background: rgba(16, 185, 129, 0.1);
-    color: #10b981;
-    border: 1px solid rgba(16, 185, 129, 0.2);
-    box-shadow: 0 0 10px rgba(16, 185, 129, 0.08);
-}
-.badge.off {
-    background: rgba(239, 68, 68, 0.1);
-    color: #f87171;
-    border: 1px solid rgba(239, 68, 68, 0.2);
-}
-.badge.warn {
-    background: rgba(245, 158, 11, 0.1);
-    color: #fbbf24;
-    border: 1px solid rgba(245, 158, 11, 0.2);
-}
-
-/* Custom Hero Section */
-.hero-container {
-    background: linear-gradient(135deg, #090e17 0%, #061f18 50%, #04120e 100%);
-    background-size: 200% 200%;
-    animation: gradientShift 18s ease infinite;
-    border: 1px solid rgba(16, 185, 129, 0.15);
-    border-radius: 20px;
-    padding: 2.8rem 3rem;
-    margin-bottom: 2rem;
-    box-shadow: 0 10px 40px rgba(4, 30, 24, 0.4);
-    position: relative;
-    overflow: hidden;
-}
-@keyframes gradientShift {
-    0% { background-position: 0% 50%; }
-    50% { background-position: 100% 50%; }
-    100% { background-position: 0% 50%; }
-}
-.hero-pattern {
-    content: '';
-    position: absolute;
-    top: 0; left: 0; right: 0; bottom: 0;
-    background-image: radial-gradient(rgba(16, 185, 129, 0.06) 1.5px, transparent 1.5px);
-    background-size: 24px 24px;
-    pointer-events: none;
-}
-.hero-badge {
-    display: inline-flex;
-    align-items: center;
-    background: rgba(16, 185, 129, 0.1);
-    border: 1px solid rgba(16, 185, 129, 0.2);
-    color: #34d399;
-    font-size: 0.72rem;
-    font-weight: 700;
-    letter-spacing: 0.12em;
-    padding: 0.35rem 0.8rem;
-    border-radius: 999px;
-    margin-bottom: 1rem;
-    box-shadow: 0 0 12px rgba(16, 185, 129, 0.1);
-}
-.hero-title {
-    font-size: 2.8rem;
-    font-weight: 800;
-    margin: 0;
-    background: linear-gradient(90deg, #ffffff 20%, #34d399 75%, #10b981 100%);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    filter: drop-shadow(0 2px 10px rgba(16, 185, 129, 0.1));
-}
-.hero-subtitle {
-    margin: 0.6rem 0 0;
-    color: #8fa0bc;
-    font-size: 1.05rem;
-    line-height: 1.5;
-}
-
-/* Glassmorphic KPI Cards */
-.kpi-card {
-    background: rgba(15, 23, 42, 0.45);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border: 1px solid rgba(255, 255, 255, 0.05);
-    border-radius: 16px;
-    padding: 1.5rem 1.8rem;
-    text-align: center;
-    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-    box-shadow: 0 4px 30px rgba(0, 0, 0, 0.2);
-}
-.kpi-card:hover {
-    transform: translateY(-4px);
-    border-color: rgba(16, 185, 129, 0.35);
-    box-shadow: 0 10px 25px rgba(16, 185, 129, 0.12);
-}
-.kpi-num {
-    font-size: 2.2rem;
-    font-weight: 800;
-    color: #fff;
-    line-height: 1.1;
-}
-.kpi-label {
-    font-size: 0.72rem;
-    color: #64748b;
-    text-transform: uppercase;
-    letter-spacing: 0.1em;
-    margin-top: 0.4rem;
-}
-.kpi-card.blue:hover {
-    border-color: rgba(59, 130, 246, 0.4);
-    box-shadow: 0 10px 25px rgba(59, 130, 246, 0.12);
-}
-.kpi-card.green:hover {
-    border-color: rgba(16, 185, 129, 0.4);
-    box-shadow: 0 10px 25px rgba(16, 185, 129, 0.12);
-}
-.kpi-card.amber:hover {
-    border-color: rgba(245, 158, 11, 0.4);
-    box-shadow: 0 10px 25px rgba(245, 158, 11, 0.12);
-}
-.kpi-card.purple:hover {
-    border-color: rgba(139, 92, 246, 0.4);
-    box-shadow: 0 10px 25px rgba(139, 92, 246, 0.12);
-}
-.kpi-card.blue .kpi-num { color: #60a5fa; }
-.kpi-card.green .kpi-num { color: #34d399; }
-.kpi-card.amber .kpi-num { color: #fbbf24; }
-.kpi-card.purple .kpi-num { color: #c084fc; }
-
-/* Custom Tabs Active Polish */
-.stTabs [data-baseweb="tab-list"] {
-    background: rgba(15, 23, 42, 0.5);
-    border-radius: 14px;
-    padding: 6px;
-    gap: 8px;
-    border: 1px solid rgba(255, 255, 255, 0.05);
-}
-.stTabs [data-baseweb="tab"] {
-    background: transparent !important;
-    color: #64748b !important;
-    border-radius: 10px !important;
-    font-weight: 600;
-    padding: 0.6rem 1.2rem !important;
-    transition: all 0.2s ease;
-}
-.stTabs [data-baseweb="tab"]:hover {
-    color: #e2e8f0 !important;
-    background: rgba(255, 255, 255, 0.03) !important;
-}
-.stTabs [aria-selected="true"] {
-    background: linear-gradient(135deg, rgba(16, 185, 129, 0.15), rgba(16, 185, 129, 0.05)) !important;
-    color: #34d399 !important;
-    border: 1px solid rgba(16, 185, 129, 0.25) !important;
-    box-shadow: 0 4px 12px rgba(16, 185, 129, 0.08) !important;
-}
-
-/* Custom Phase Cards */
-.phase-card {
-    background: rgba(15, 23, 42, 0.45);
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    border-left: 4px solid #10b981;
-    border-radius: 12px;
-    padding: 1.2rem 1.5rem;
-    margin-bottom: 1rem;
-    transition: all 0.2s ease;
-}
-.phase-card:hover {
-    transform: translateX(4px);
-    background: rgba(15, 23, 42, 0.65);
-    border-color: rgba(255, 255, 255, 0.1);
-}
-.phase-card.voice { border-left-color: #8b5cf6; }
-.phase-card b { color: #f1f5f9; font-size: 1.05rem; }
-.phase-card span { color: #94a3b8; font-size: 0.88rem; display: block; margin-top: 0.2rem; }
-
-/* Custom Terminal-Style Log Box */
-.log-box {
-    background: #05070c;
-    color: #34d399;
-    font-family: 'Fira Code', 'Cascadia Code', monospace;
-    font-size: 0.78rem;
-    padding: 1.2rem 1.5rem;
-    border-radius: 12px;
-    max-height: 400px;
-    overflow-y: auto;
-    white-space: pre-wrap;
-    line-height: 1.65;
-    border: 1px solid rgba(16, 185, 129, 0.15);
-    box-shadow: inset 0 0 15px rgba(0, 0, 0, 0.8);
-}
-.log-box .err { color: #f87171; font-weight: 500; }
-.log-box .warn { color: #fbbf24; font-weight: 500; }
-.log-box .ok { color: #34d399; font-weight: 500; }
-
-/* Drag and drop zone styling */
-[data-testid="stFileUploader"] {
-    background: rgba(15, 23, 42, 0.3);
-    border: 2px dashed rgba(16, 185, 129, 0.15);
-    border-radius: 12px;
-    padding: 1.5rem;
-    transition: all 0.3s ease;
-}
-[data-testid="stFileUploader"]:hover {
-    border-color: rgba(16, 185, 129, 0.4);
-    background: rgba(16, 185, 129, 0.02);
-}
-
-/* Interactive zoom gallery */
-div[data-testid="element-container"] img {
-    transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.05);
-}
-div[data-testid="element-container"] img:hover {
-    transform: scale(1.05);
-    border-color: rgba(16, 185, 129, 0.3);
-    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
-}
-
-/* Empty State Styling */
-.empty-state-card {
-    text-align: center;
-    padding: 3.5rem 2rem;
-    background: rgba(15, 23, 42, 0.2);
-    border: 2px dashed rgba(255, 255, 255, 0.06);
-    border-radius: 16px;
-    margin: 2rem 0;
-}
-.empty-state-emoji {
-    font-size: 3rem;
-    margin-bottom: 1.2rem;
-    filter: drop-shadow(0 0 10px rgba(255,255,255,0.05));
-}
-.empty-state-title {
-    font-size: 1.25rem;
-    font-weight: 600;
-    color: #f1f5f9;
-    margin-bottom: 0.5rem;
-}
-.empty-state-subtitle {
-    font-size: 0.92rem;
-    color: #64748b;
-    max-width: 440px;
-    margin: 0 auto;
-}
-
-/* Inputs & Form styling */
-.stTextInput input, .stSelectbox select {
-    background: #0f131a !important;
-    border: 1px solid rgba(255,255,255,0.08) !important;
-    color: #e2e8f0 !important;
-    border-radius: 8px !important;
-    font-size: 0.9rem !important;
-    transition: border-color 0.2s ease !important;
-}
-.stTextInput input:focus, .stSelectbox select:focus {
-    border-color: #10b981 !important;
-}
-label {
-    color: #94a3b8 !important;
-    font-size: 0.85rem !important;
-    font-weight: 600 !important;
-}
-.stDivider { border-color: rgba(255,255,255,0.05) !important; }
-h2, h3 { color: #f1f5f9 !important; font-weight: 700 !important; }
-p, .stMarkdown p { color: #94a3b8; }
-
-/* Custom primary buttons */
-.stButton > button {
-    background: linear-gradient(135deg, #10b981, #059669) !important;
-    color: #fff !important;
-    border: none !important;
-    border-radius: 10px !important;
-    font-weight: 600 !important;
-    padding: 0.65rem 1.5rem !important;
-    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1) !important;
-    box-shadow: 0 4px 12px rgba(16, 185, 129, 0.2) !important;
-}
-.stButton > button:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 8px 20px rgba(16, 185, 129, 0.4) !important;
-}
-.stButton > button:active {
-    transform: translateY(0);
-}
-</style>
-""", unsafe_allow_html=True)
+# Inject Master CSS Stylesheet
+st.markdown(CSS, unsafe_allow_html=True)
 
 
 # ── Helper: State Initializer ──
@@ -344,86 +196,115 @@ def init():
 init()
 
 def ep_root():
-    ep = st.session_state.metadata.get("episode", "x")
-    return config.OUTPUT_DIR / f"ep{ep}", ep
+    # Mirror parse_node / agent.py exactly (shared identity helpers) so the UI
+    # reads the right folder for progress, logs, results, etc.
+    meta = st.session_state.metadata
+    return identity.episode_root(meta), meta.get("episode", "x")
 
-def empty_state(emoji, title, subtitle):
+
+def empty_state(icon, title, subtitle):
+    if icon.startswith("fa-"):
+        icon_html = f"<div class='empty-state-icon'><i class='{icon}'></i></div>"
+    else:
+        icon_html = f"<div class='empty-state-emoji'>{icon}</div>"
     st.markdown(f"""
     <div class='empty-state-card'>
-        <div class='empty-state-emoji'>{emoji}</div>
+        {icon_html}
         <div class='empty-state-title'>{title}</div>
         <div class='empty-state-subtitle'>{subtitle}</div>
     </div>
     """, unsafe_allow_html=True)
 
 def custom_progress(current, total, label):
-    pct = int((current / total) * 100) if total else 0
+    val = current / total if total else 0.0
+    val_clamped = min(1.0, max(0.0, val))
+    pct = int(val_clamped * 100)
     st.markdown(f"""
     <div style='display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; margin-top: 10px;'>
         <span style='font-size: 0.88rem; font-weight: 600; color: #cbd5e1;'>{label}</span>
         <span style='font-size: 0.88rem; font-weight: 700; color: #34d399;'>{current}/{total} ({pct}%)</span>
     </div>
     """, unsafe_allow_html=True)
-    st.progress(current/total if total else 0)
+    st.progress(val_clamped)
 
 
 # ── Sidebar Brand & Options ──
 with st.sidebar:
-    # Visual Brand Area
     st.markdown("""
-    <div style='text-align: center; padding: 1.5rem 0; background: linear-gradient(180deg, rgba(16, 185, 129, 0.08) 0%, transparent 100%); border-radius: 12px; margin-top: 1rem; margin-bottom: 1.5rem; border: 1px solid rgba(16, 185, 129, 0.1);'>
-        <div style='font-size: 2.2rem; filter: drop-shadow(0 0 10px rgba(16, 185, 129, 0.4)); margin-bottom: 0.3rem;'>🐍</div>
-        <div style='font-weight: 800; font-size: 1.25rem; letter-spacing: 0.05em; background: linear-gradient(90deg, #10b981, #34d399); -webkit-background-clip: text; -webkit-text-fill-color: transparent;'>SCALES & TAILS</div>
-        <div style='font-size: 0.72rem; color: #64748b; text-transform: uppercase; letter-spacing: 0.12em; margin-top: 0.2rem;'>Production Studio</div>
+    <div class='sidebar-brand'>
+        <div class='sidebar-brand-icon'><i class="fa-solid fa-film"></i></div>
+        <div class='sidebar-brand-name'>CINEFLOW</div>
+        <div class='sidebar-brand-sub'>Production Studio</div>
     </div>
     """, unsafe_allow_html=True)
 
     key_ok = bool(config.GEMINI_API_KEYS)
-    st.markdown(
-        f"**API Key Status** &nbsp; <span class='badge {'ok' if key_ok else 'off'}'>"
-        f"{'Connected' if key_ok else 'Missing'}</span> &nbsp; <span style='font-size:0.8rem;color:#8fa0bc;'>({len(config.GEMINI_API_KEYS)} keys)</span>",
-        unsafe_allow_html=True
-    )
-    st.caption(f"TTS Model: `{config.GEMINI_TTS_MODEL}`")
-    st.caption(f"Voice: `{config.VOICE_NAME}` (Enceladus)")
-    st.caption(f"Images: Google Flow Automation")
+    st.markdown(f"""
+    <div class="sidebar-stat-row">
+        <span class="sidebar-stat-label"><i class="fa-solid fa-key sidebar-icon"></i> API Keys</span>
+        <span class="badge {'ok' if key_ok else 'off'}">{'Connected' if key_ok else 'Missing'}</span>
+    </div>
+    <div class="sidebar-stat-row" style="margin-bottom: 1rem;">
+        <span class="sidebar-stat-label"><i class="fa-solid fa-waveform-lines sidebar-icon"></i> TTS Voice</span>
+        <span class="sidebar-stat-value">{config.VOICE_NAME}</span>
+    </div>
+    """, unsafe_allow_html=True)
 
-    st.markdown("<hr style='border-color:rgba(255,255,255,0.05)'>", unsafe_allow_html=True)
-    st.markdown("**Image Generation Settings**")
-    
+    st.markdown("<hr style='border-color:rgba(255,255,255,0.05); margin: 0.5rem 0;'>", unsafe_allow_html=True)
+    st.markdown("<span class='sidebar-section-title'><i class='fa-solid fa-sliders'></i> Generation</span>", unsafe_allow_html=True)
+
     st.session_state.download_res = st.selectbox(
-        "Download Resolution", 
-        ["1K", "2K"],
-        index=["1K","2K"].index(st.session_state.download_res),
-        help="Select standard (1K) or high resolution (2K) downloads from the Flow editor library."
+        "Download Resolution",
+        ["1K", "1K"],
+        index=["1K","1K"].index(st.session_state.download_res),
+        help="Select standard (1K) or high resolution (1K) downloads."
     )
-    
+
     st.session_state.submit_delay = st.slider(
-        "Submit delay (seconds)", 
+        "Submit delay (seconds)",
         2, 15,
         int(st.session_state.submit_delay),
-        help="Wait time between firing prompts into the browser window to avoid server timeouts."
+        help="Wait time between firing prompts to avoid server rate limits."
     )
 
     if st.session_state.parsed:
-        st.markdown("<hr style='border-color:rgba(255,255,255,0.05)'>", unsafe_allow_html=True)
+        st.markdown("<hr style='border-color:rgba(255,255,255,0.05); margin: 1rem 0 0.5rem 0;'>", unsafe_allow_html=True)
+        st.markdown("<span class='sidebar-section-title'><i class='fa-solid fa-chart-bar'></i> Package Metrics</span>", unsafe_allow_html=True)
         meta = st.session_state.metadata
-        st.markdown(f"**Episode:** `ep{meta.get('episode','?')}`")
-        st.markdown(f"**Chapters Count:** `{len(st.session_state.chapters)}`")
-        st.markdown(f"**Image Prompts:** `{len(st.session_state.images)}`")
+        st.markdown(f"""
+        <div class="sidebar-stat-row">
+            <span class="sidebar-stat-label"><i class="fa-solid fa-clapperboard sidebar-icon"></i> Episode</span>
+            <span class="sidebar-stat-value">ep{meta.get('episode','?')}</span>
+        </div>
+        <div class="sidebar-stat-row">
+            <span class="sidebar-stat-label"><i class="fa-solid fa-scroll sidebar-icon"></i> Chapters</span>
+            <span class="sidebar-stat-value">{len(st.session_state.chapters)}</span>
+        </div>
+        <div class="sidebar-stat-row">
+            <span class="sidebar-stat-label"><i class="fa-solid fa-image sidebar-icon"></i> Prompts</span>
+            <span class="sidebar-stat-value">{len(st.session_state.images)}</span>
+        </div>
+        """, unsafe_allow_html=True)
 
 
 # ── Animated Hero Section ──
 st.markdown("""
 <div class='hero-container'>
   <div class='hero-pattern'></div>
-  <div class='hero-badge'>V2.0 PRODUCTION ENGINE</div>
-  <h1 class='hero-title'>🐍 Scales & Tails</h1>
-  <p class='hero-subtitle'>Automated YouTube Production Pipeline — Generates rich narration voiceovers and Google Flow scenes in parallel.</p>
+  <div class='hero-badge'><i class="fa-solid fa-bolt"></i>&nbsp;V2.0 PRODUCTION ENGINE</div>
+  <h1 class='hero-title'>
+    <span class='hero-title-icon'><i class="fa-solid fa-film"></i></span>
+    <span class='hero-title-text'>CineFlow Studio</span>
+  </h1>
+  <p class='hero-subtitle'>Automated Video Production Pipeline &mdash; Generates rich narration voiceovers and high-fidelity visual scenes in parallel.</p>
 </div>
 """, unsafe_allow_html=True)
 
-tab_upload, tab_run, tab_results = st.tabs(["📁  Upload & Parse File", "▶️  Run Production Pipeline", "📊  Results Gallery"])
+tab_upload, tab_run, tab_results = st.tabs([
+    "\u2009\u2009Upload & Parse",
+    "\u2009\u2009Run Pipeline",
+    "\u2009\u2009Results Gallery",
+])
 
 
 # ── Tab 1: Upload & Parse ──
@@ -443,7 +324,12 @@ with tab_upload:
             help="Type or paste the complete absolute path to your file on disk."
         )
 
-    if st.button("Parse Input Package", type="primary", use_container_width=True, help="Extract script chapters, video titles, and image generation prompts from your file."):
+    st.markdown("<br>", unsafe_allow_html=True)
+    _, col_btn, _ = st.columns([1.5, 1.2, 1.5])
+    with col_btn:
+        parse_triggered = st.button("Parse Input Package", type="primary", use_container_width=True, help="Extract script chapters, video titles, and image generation prompts from your file.")
+
+    if parse_triggered:
         try:
             if uploaded:
                 tmp = config.PROJECT_ROOT / "templates" / "_uploaded_input.txt"
@@ -476,14 +362,15 @@ with tab_upload:
         st.markdown("<br>", unsafe_allow_html=True)
         cols = st.columns(4)
         cards = [
-            ("blue",   len(st.session_state.chapters), "Chapters Loaded"),
-            ("green",  len(st.session_state.images),   "Image Prompts"),
-            ("purple", config.VOICE_NAME,               "Voice Voiceover"),
-            ("amber",  f"ep{meta.get('episode','?')}",  "Episode Number"),
+            ("blue",   len(st.session_state.chapters), "Chapters Loaded",  "fa-solid fa-scroll"),
+            ("green",  len(st.session_state.images),   "Image Prompts",    "fa-solid fa-image"),
+            ("purple", config.VOICE_NAME,               "Voice Engine",     "fa-solid fa-waveform-lines"),
+            ("amber",  f"ep{meta.get('episode','?')}",  "Episode",          "fa-solid fa-clapperboard"),
         ]
-        for col, (cls, val, label) in zip(cols, cards):
+        for col, (cls, val, label, icon) in zip(cols, cards):
             col.markdown(
                 f"<div class='kpi-card {cls}'>"
+                f"<div class='kpi-icon'><i class='{icon}'></i></div>"
                 f"<div class='kpi-num'>{val}</div>"
                 f"<div class='kpi-label'>{label}</div></div>",
                 unsafe_allow_html=True
@@ -491,35 +378,112 @@ with tab_upload:
 
         if meta.get("video_title"):
             st.markdown("<br>", unsafe_allow_html=True)
-            st.info(f"🎬 **Active Video Title:** {meta['video_title']}")
+            st.markdown(
+                f"<div class='alert-card'>"
+                f"<i class='fa-solid fa-clapperboard'></i>"
+                f"<span><b>Active Video Title:</b> {meta['video_title']}</span>"
+                f"</div>",
+                unsafe_allow_html=True
+            )
 
         st.markdown("<br>", unsafe_allow_html=True)
         col1, col2 = st.columns(2)
         with col1:
-            with st.expander(f"📝 Script Chapters ({len(st.session_state.chapters)})", expanded=True):
-                for c in st.session_state.chapters:
-                    st.markdown(f"**Chapter {c['number']} · {c['name']}**")
-                    st.caption(c['text'][:220] + ("…" if len(c['text'])>220 else ""))
-                    st.markdown("<hr style='margin: 0.5rem 0; border-color: rgba(255,255,255,0.03)'>", unsafe_allow_html=True)
+            st.markdown(f"<h3 style='color:#f1f5f9; font-weight:700; margin-bottom:0.8rem;'><i class='fa-solid fa-scroll' style='color:#10b981; margin-right:8px;'></i>Script Chapters ({len(st.session_state.chapters)})</h3>", unsafe_allow_html=True)
+            for c in st.session_state.chapters:
+                st.markdown(f"""
+                <div class="preview-card">
+                    <div class="preview-card-header">
+                        <span class="preview-card-title">Ch {c['number']} &mdash; {c['name']}</span>
+                        <span class="preview-card-meta"><i class="fa-solid fa-file-lines" style="margin-right:3px;"></i>Script</span>
+                    </div>
+                    <div class="preview-card-text">{c['text'][:220]}&hellip;</div>
+                </div>
+                """, unsafe_allow_html=True)
         with col2:
-            with st.expander(f"🖼️ Google Flow Image Prompts ({len(st.session_state.images)})", expanded=True):
-                for im in st.session_state.images:
-                    st.markdown(f"**Prompt {im['number']} · Time {im['timestamp']}**")
-                    st.caption(im['prompt'][:220] + ("…" if len(im['prompt'])>220 else ""))
-                    st.markdown("<hr style='margin: 0.5rem 0; border-color: rgba(255,255,255,0.03)'>", unsafe_allow_html=True)
+            st.markdown(f"<h3 style='color:#f1f5f9; font-weight:700; margin-bottom:0.8rem;'><i class='fa-solid fa-image' style='color:#3b82f6; margin-right:8px;'></i>Visual Prompts ({len(st.session_state.images)})</h3>", unsafe_allow_html=True)
+            for im in st.session_state.images:
+                is_vid = im.get("media_type") == "video"
+                icon   = "fa-solid fa-video" if is_vid else "fa-solid fa-camera"
+                label  = im.get("clip_label") or im.get("number", "?")
+                kind   = "Clip" if is_vid else "Prompt"
+                st.markdown(f"""
+                <div class="preview-card prompt-card">
+                    <div class="preview-card-header">
+                        <span class="preview-card-title"><i class="{icon}" style="color:#60a5fa; margin-right:5px;"></i>{kind} {label}</span>
+                        <span class="preview-card-meta"><i class="fa-solid fa-clock" style="margin-right:3px;"></i>{im.get('timestamp', '?')}</span>
+                    </div>
+                    <div class="preview-card-text">{im.get('prompt', '')[:220]}&hellip;</div>
+                </div>
+                """, unsafe_allow_html=True)
     else:
-        empty_state("📁", "No input package loaded", "Upload a master input text file or specify a file path above to parse chapters and image prompts.")
+        empty_state("fa-solid fa-folder-open", "No input package loaded", "Upload a master input text file or specify a file path above to parse chapters and image prompts.")
 
 
 # ── Tab 2: Run Pipeline ──
 with tab_run:
     if not st.session_state.parsed:
-        empty_state("▶️", "Pipeline ready to launch", "You need to upload and parse an input file in the first tab before launching the pipeline.")
+        empty_state("fa-solid fa-circle-play", "Pipeline ready to launch", "You need to upload and parse an input file in the first tab before launching the pipeline.")
     else:
         root, ep = ep_root()
+        channel_dir = st.session_state.metadata.get("channel_dir", "")
+        ep_folder = identity.episode_folder(st.session_state.metadata)
+        draft_name = identity.draft_name(st.session_state.metadata)
         progress = ProgressTracker(str(root / config.PROGRESS_FILE))
         n_ch = len(st.session_state.chapters)
         n_im = len(st.session_state.images)
+
+        # ── Handle Re-plan Action ──
+        if st.session_state.get("trigger_replan"):
+            st.session_state.trigger_replan = False
+            for fn in ("edit_plan.json", "edit_plan_approved.json"):
+                fp = root / fn
+                if fp.exists():
+                    try:
+                        fp.unlink()
+                    except Exception:
+                        pass
+            st.success("Re-plan triggered: EditPlan cleared. You can now re-run the agent.")
+            st.rerun()
+
+        # ── Render Phase Tracker Stepper ──
+        log_path = root / "agent_log.txt"
+        current_phase = get_current_phase(log_path) if log_path.exists() else "parse"
+        st.markdown("<br>", unsafe_allow_html=True)
+        render_phase_tracker(current_phase)
+
+        # ── Live status banner — the agent runs as a SEPARATE background
+        #    process (see the "Launch Production Agent" button below), so this
+        #    page never updates on its own. Without auto-refresh, approving the
+        #    EditPlan looks like it "does nothing": the click causes exactly
+        #    one rerun, then the page sits frozen on that snapshot while the
+        #    agent keeps working (transcribe/align/build/report) invisibly in
+        #    its own console window. Auto-refresh (below) is what actually
+        #    surfaces that ongoing progress.
+        status = get_status_summary(log_path, root / "edit_plan.json", root / "edit_plan_approved.json")
+        banner_class = {"paused": "paused", "error": "error", "done": "success"}.get(status["state"], "")
+        detail_html = f"<div class='status-detail'>{status['detail']}</div>" if status["detail"] else ""
+        st.markdown(
+            f"<div class='alert-card {banner_class}'><i class='fa-solid fa-circle-info'></i>"
+            f"<div class='status-banner'><div class='status-headline'>{status['emoji']} {status['headline']}</div>{detail_html}</div></div>",
+            unsafe_allow_html=True,
+        )
+
+        col_auto, col_interval, _ = st.columns([1.3, 1, 2])
+        with col_auto:
+            # Off by default and NOT auto-enabled — this reloads the whole
+            # browser tab (the only no-extra-dependency way to auto-update a
+            # Streamlit page), which is disruptive if it fires too often, so
+            # it's opt-in and the interval is generous by default.
+            auto_refresh = st.checkbox("🔄 Auto-refresh page", value=False,
+                                        help="Reloads this browser tab periodically so you can watch progress without "
+                                             "clicking Refresh manually. Off by default since it's a full page reload, "
+                                             "not a gentle update — turn it on only while you're actively watching.")
+        with col_interval:
+            interval = st.selectbox("Every", [15, 30, 60], index=0, format_func=lambda s: f"{s}s",
+                                     disabled=not auto_refresh, label_visibility="collapsed")
+        if auto_refresh and status["state"] in ("running", "paused"):
+            st.markdown(f'<meta http-equiv="refresh" content="{interval}">', unsafe_allow_html=True)
 
         st.markdown("<br>", unsafe_allow_html=True)
         FULL = "🎬 Full video (voice → images → CapCut)"
@@ -527,8 +491,8 @@ with tab_run:
             "What to produce",
             [FULL, "Voice only", "Images only", "CapCut only"],
             horizontal=True,
-            help="Full video runs all three phases automatically: Gemini TTS voice, "
-                 "Google Flow images, then assembles the CapCut project. The other "
+            help="Full video runs all three phases automatically: TTS narration, "
+                 "visual scene images, then assembles the CapCut project. The other "
                  "options run just one phase.",
         )
         st.session_state.run_mode = run_mode
@@ -536,35 +500,124 @@ with tab_run:
         do_img   = run_mode in (FULL, "Images only")
         do_cap   = run_mode in (FULL, "CapCut only")
 
+        LONGFORM = "🎬 Long-form (16:9)"
+        SHORTS   = "📱 Short (9:16 · ≤70s)"
+        # Default from the input file's optional "FORMAT: shorts" line, so a
+        # shorts input auto-selects the right format; the radio still wins.
+        meta_fmt = (st.session_state.metadata or {}).get("format", "video")
+        fmt_choice = st.radio(
+            "Format",
+            [LONGFORM, SHORTS],
+            index=1 if meta_fmt == "shorts" else 0,
+            horizontal=True,
+            help="Shorts builds the CapCut project on a vertical 1080×1920 canvas. "
+                 "Everything else in the pipeline is identical.",
+        )
+        st.session_state.video_format = "shorts" if fmt_choice == SHORTS else "video"
+        # The radio overrides the file's FORMAT: line and is passed to the agent
+        # as --format, which changes the output folder/draft/thread identity.
+        # Mirror it into metadata and rerun so ep_root/draft_name (computed
+        # above) immediately point at the folder the agent will actually use.
+        if st.session_state.metadata.get("format", "video") != st.session_state.video_format:
+            st.session_state.metadata["format"] = st.session_state.video_format
+            st.rerun()
+        if st.session_state.video_format == "shorts":
+            st.markdown(
+                "<div class='alert-card'><i class='fa-solid fa-mobile-screen'></i> "
+                "<span><b>Shorts mode:</b> vertical 1080×1920 canvas. Keep total narration ≤ ~70s, "
+                "and write image prompts that request <b>vertical (9:16)</b> images.</span></div>",
+                unsafe_allow_html=True,
+            )
+
         st.markdown("<br>", unsafe_allow_html=True)
 
         if do_voice:
             st.markdown(
                 f"<div class='phase-card voice'>"
-                f"<div class='phase-title'>🔊 Phase 1 — Narrative Voiceovers</div>"
-                f"<div class='phase-desc'>Processes {n_ch} chapters with Google Gemini TTS (`{config.GEMINI_TTS_MODEL}`) -> saved to `output/ep{ep}/voice/`</div>"
+                f"<div class='phase-title'><i class='fa-solid fa-microphone-lines'></i> Phase 1 &mdash; Narrative Voiceovers</div>"
+                f"<div class='phase-desc'>Processes {n_ch} chapters with Gemini TTS &rarr; saved to <code>output/{channel_dir}/{ep_folder}/voice/</code></div>"
                 f"</div>", unsafe_allow_html=True
             )
         if do_img:
+            img_engine_name = "Google Flow" if config.IMAGE_MODE == "flow" else "Gemini Image API"
             st.markdown(
                 f"<div class='phase-card'>"
-                f"<div class='phase-title'>🎨 Phase 2 — Automated Illustration Images</div>"
-                f"<div class='phase-desc'>Submits {n_im} prompts to Google Flow at {st.session_state.download_res} quality -> saved to `output/ep{ep}/images/`</div>"
+                f"<div class='phase-title'><i class='fa-solid fa-paintbrush'></i> Phase 2 &mdash; Automated Illustration Images</div>"
+                f"<div class='phase-desc'>Submits {n_im} prompts to {img_engine_name} at {st.session_state.download_res} quality &rarr; saved to <code>output/{channel_dir}/{ep_folder}/images/</code></div>"
                 f"</div>", unsafe_allow_html=True
             )
         if do_cap:
             st.markdown(
-                f"<div class='phase-card'>"
-                f"<div class='phase-title'>🎬 Phase 3 — CapCut Video Assembly</div>"
-                f"<div class='phase-desc'>Transcribes the voice, times each image to its spoken line, adds captions + VS cards, and writes the CapCut project `ep{ep}` (open CapCut to edit/export).</div>"
+                f"<div class='phase-card capcut'>"
+                f"<div class='phase-title'><i class='fa-solid fa-film'></i> Phase 3 &mdash; CapCut Video Assembly</div>"
+                f"<div class='phase-desc'>Transcribes voice, aligns images, adds captions, writes CapCut project <code>{draft_name}</code>.</div>"
                 f"</div>", unsafe_allow_html=True
             )
+
+        # ── EditPlan Checklist (HITL Approval Panel) ──
+        plan_file = root / "edit_plan.json"
+        approved_file = root / "edit_plan_approved.json"
+        # Reuse `status` (computed above) rather than re-deriving file
+        # existence here — a plan file can be stale and about to be
+        # overwritten by a silent backend restart (see get_status_summary),
+        # and the checklist must not invite approving a plan that's already
+        # been discarded.
+        if status["state"] == "paused":
+            st.markdown("<br>", unsafe_allow_html=True)
+            st.subheader("📋 Senior CapCut Editor - EditPlan Checklist")
+            try:
+                with plan_file.open(encoding="utf-8") as f:
+                    edit_plan = json.load(f)
+                approved_plan = render_approval_panel(edit_plan)
+                if approved_plan is not None:
+                    # Save approved plan atomically: agent.py polls for this
+                    # exact file to EXIST as its "approved" signal, running as
+                    # a separate process. Writing directly to approved_file
+                    # would let it observe the file mid-write (created/
+                    # truncated by open("w"), not yet fully dumped) and fail
+                    # to parse an empty/partial JSON payload. Write to a temp
+                    # file first, then atomically rename into place — the
+                    # poller can only ever see it fully absent or fully written.
+                    tmp_file = approved_file.with_suffix(".json.tmp")
+                    with tmp_file.open("w", encoding="utf-8") as f:
+                        json.dump(approved_plan, f, indent=2, ensure_ascii=False)
+                    os.replace(tmp_file, approved_file)
+
+                    # VERIFY it was actually picked up, don't just assume it.
+                    # agent.py runs as a completely separate background process
+                    # (launched via "Launch Production Agent") that polls for
+                    # this exact file and deletes it once read. If that process
+                    # crashed, was closed, or was never started, writing the
+                    # file does nothing and the plan would look "approved" here
+                    # forever while nothing actually builds — silently. Wait
+                    # briefly and check whether it disappeared (consumed).
+                    with st.spinner("Waiting for the background agent to pick up your approval..."):
+                        picked_up = False
+                        for _ in range(10):  # ~10s at 1s/poll — agent.py polls every 1s itself
+                            time.sleep(1)
+                            if not approved_file.exists():
+                                picked_up = True
+                                break
+
+                    if picked_up:
+                        st.success("Approved and picked up by the agent — it's now building the CapCut project.")
+                        st.toast("Approved!", icon="✅")
+                    else:
+                        st.error(
+                            "Approval was saved, but the background agent never picked it up within 10s. "
+                            "It's likely not running anymore (closed console window, crashed, or never started). "
+                            "Click **Launch Production Agent** below to start/restart it — your approval is still "
+                            "saved on disk and it will pick it up as soon as it's running."
+                        )
+                    st.rerun()
+            except Exception as exc:
+                st.error(f"Error loading EditPlan: {exc}")
 
         # Progress stats
         st.markdown("<br>", unsafe_allow_html=True)
         ch_done = progress.chapters_done
         im_done = progress.images_done
-        cap_dir = config.CAPCUT_DRAFT_DIR / f"ep{ep}"
+        cap_dir = config.CAPCUT_DRAFT_DIR / draft_name
         cap_ready = (cap_dir / "draft_content.json").exists()
         cap_dur = "—"
         if cap_ready:
@@ -573,16 +626,16 @@ with tab_run:
             except Exception:
                 cap_dur = "ready"
         cols = st.columns(4)
-        cols[0].markdown(f"<div class='kpi-card purple'><div class='kpi-num'>{ch_done}/{n_ch}</div><div class='kpi-label'>Voice Finished</div></div>", unsafe_allow_html=True)
-        cols[1].markdown(f"<div class='kpi-card blue'><div class='kpi-num'>{im_done}/{n_im}</div><div class='kpi-label'>Images Finished</div></div>", unsafe_allow_html=True)
-        cols[2].markdown(f"<div class='kpi-card green'><div class='kpi-num'>{cap_dur}</div><div class='kpi-label'>CapCut Project</div></div>", unsafe_allow_html=True)
+        cols[0].markdown(f"<div class='kpi-card purple'><div class='kpi-icon'><i class='fa-solid fa-microphone-lines'></i></div><div class='kpi-num'>{ch_done}/{n_ch}</div><div class='kpi-label'>Voice Finished</div></div>", unsafe_allow_html=True)
+        cols[1].markdown(f"<div class='kpi-card blue'><div class='kpi-icon'><i class='fa-solid fa-image'></i></div><div class='kpi-num'>{im_done}/{n_im}</div><div class='kpi-label'>Images Finished</div></div>", unsafe_allow_html=True)
+        cols[2].markdown(f"<div class='kpi-card green'><div class='kpi-icon'><i class='fa-solid fa-film'></i></div><div class='kpi-num'>{cap_dur}</div><div class='kpi-label'>CapCut Project</div></div>", unsafe_allow_html=True)
 
         eta = []
-        if do_img and (n_im-im_done)>0: 
-            eta.append(f"~{(n_im-im_done)*55//60}m images")
-        if do_voice and (n_ch-ch_done)>0: 
+        if do_img and (n_im-im_done)>0:
+            eta.append(f"~{(n_im-im_done)*55//60}m imgs")
+        if do_voice and (n_ch-ch_done)>0:
             eta.append(f"~{(n_ch-ch_done)*20}s voice")
-        cols[3].markdown(f"<div class='kpi-card amber'><div class='kpi-num'>{' · '.join(eta) if eta else 'Completed'}</div><div class='kpi-label'>ETA Estimation</div></div>", unsafe_allow_html=True)
+        cols[3].markdown(f"<div class='kpi-card amber'><div class='kpi-icon'><i class='fa-solid fa-clock'></i></div><div class='kpi-num'>{' · '.join(eta) if eta else '✓ Done'}</div><div class='kpi-label'>ETA</div></div>", unsafe_allow_html=True)
 
         st.markdown("<br>", unsafe_allow_html=True)
         if n_ch and do_voice: 
@@ -592,9 +645,35 @@ with tab_run:
 
         if progress.chapters_done or progress.images_done or progress.data.get("submitted_prompts"):
             st.markdown("<br>", unsafe_allow_html=True)
-            st.info("ℹ️ Previous progress detected. Completed steps will be skipped automatically on start.")
-            if st.button("🗑️ Reset Pipeline Progress Tracker", type="secondary", help="Clear the saved progress file to force regenerate all audio and image files."):
+            st.markdown(
+                "<div class='alert-card'><i class='fa-solid fa-circle-info'></i> "
+                "<span>Previous progress detected &mdash; completed steps will be skipped automatically on start.</span></div>",
+                unsafe_allow_html=True
+            )
+            _, col_reset, _ = st.columns([1.5, 1.2, 1.5])
+            with col_reset:
+                reset_triggered = st.button("Reset Pipeline Progress", type="secondary", use_container_width=True, help="Clear the saved progress file to force regenerate all audio and image files.")
+            if reset_triggered:
                 progress.reset()
+                for fn in ("edit_plan.json", "edit_plan_approved.json", "agent_log.txt"):
+                    fp = root / fn
+                    if fp.exists():
+                        try: fp.unlink()
+                        except Exception: pass
+                # Also clear the LangGraph checkpoint thread so the next agent
+                # run starts completely fresh with the current file content,
+                # not the old image/chapter list stored in the checkpoint.
+                try:
+                    import sqlite3
+                    db_path = config.PROJECT_ROOT / "agent_runs.db"
+                    if db_path.exists():
+                        conn = sqlite3.connect(str(db_path))
+                        for tbl in ("checkpoints", "writes"):
+                            conn.execute(f"DELETE FROM {tbl} WHERE thread_id=?", (draft_name,))
+                        conn.commit()
+                        conn.close()
+                except Exception:
+                    pass
                 st.success("Progress tracker successfully reset.")
                 st.toast("Progress reset", icon="🗑️")
                 st.rerun()
@@ -602,62 +681,87 @@ with tab_run:
         if do_img or do_cap:
             st.markdown("<br>", unsafe_allow_html=True)
             steps = []
-            if do_img:
+            if do_img and config.IMAGE_MODE == "flow":
                 steps.append("**Sign into Google/Flow** in the Chrome window that opens on the first image run (it then stays logged in).")
             if do_cap:
                 steps.append("**Close CapCut** before running — the final step writes the project file (CapCut overwrites drafts if left open).")
             st.info("Before launching:\n\n" + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)))
 
         st.markdown("<br>", unsafe_allow_html=True)
-        c1, c2 = st.columns([4, 1])
-        with c1:
+        _, col_btn1, col_btn2, _ = st.columns([1, 1.5, 0.8, 1])
+        with col_btn1:
             start = st.button(
-                "🚀 Launch Production Agent",
-                type="primary", 
+                "Launch Production Agent",
+                type="primary",
                 use_container_width=True,
                 help="Spawns the background automation agent. A console window will launch to run the process."
             )
-        with c2:
-            if st.button("🔄 Refresh Page State", use_container_width=True, help="Reload file counts and logs to see progress updates."):
+        with col_btn2:
+            if st.button("Refresh", use_container_width=True, key="refresh_state_btn", help="Reload file counts and logs to see progress updates."):
                 st.toast("Refreshed", icon="🔄")
                 st.rerun()
 
         if start:
-            mode_map = {FULL:"both","Voice only":"voice","Images only":"images","CapCut only":"capcut"}
-            cmd = [
-                sys.executable, str(config.PROJECT_ROOT / "agent.py"),
-                "--input", st.session_state.input_file_path,
-                "--mode", mode_map[run_mode],
-                "--submit-delay", str(st.session_state.submit_delay),
-                "--download-res", st.session_state.download_res,
-            ]
-            flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-            subprocess.Popen(cmd, creationflags=flags, cwd=str(config.PROJECT_ROOT))
-            st.success("Background Agent successfully started. Use the **Refresh** button to update stats.")
-            st.toast("Agent launched!", icon="🚀")
+            running_pid = agent_already_running(root)
+            if running_pid:
+                st.error(
+                    f"An agent is **already running** for this episode (PID {running_pid}) — not starting a second one. "
+                    "Two agents on the same episode corrupt each other's progress and freeze the pipeline at the "
+                    "approval step. Use the running one (watch the status above), or close its console window first."
+                )
+            else:
+                mode_map = {FULL:"both","Voice only":"voice","Images only":"images","CapCut only":"capcut"}
+                cmd = [
+                    sys.executable, str(config.PROJECT_ROOT / "agent.py"),
+                    "--input", st.session_state.input_file_path,
+                    "--mode", mode_map[run_mode],
+                    "--submit-delay", str(st.session_state.submit_delay),
+                    "--download-res", st.session_state.download_res,
+                    "--format", st.session_state.get("video_format", "video"),
+                    "--gui"
+                ]
+                flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                subprocess.Popen(cmd, creationflags=flags, cwd=str(config.PROJECT_ROOT))
+                st.success("Background Agent successfully started. Use the **Refresh** button to update stats.")
+                st.toast("Agent launched!", icon="🚀")
 
         # Live terminal log
         log_path = root / config.LOG_FILE
         if log_path.exists():
-            st.markdown("<br>### 📟 Agent Terminal Activity", unsafe_allow_html=True)
+            st.markdown("<br>", unsafe_allow_html=True)
+            st.markdown(
+                f"<div class='log-header'><div class='log-title'><i class='fa-solid fa-terminal'></i> Agent Live Output</div><div class='live-dot'>LIVE</div></div>",
+                unsafe_allow_html=True
+            )
             try:
-                raw = log_path.read_text(encoding="utf-8").splitlines()[-60:]
+                raw = log_path.read_text(encoding="utf-8").splitlines()[-150:]
                 html_lines = []
                 for l in raw:
                     if "[ERROR]" in l: html_lines.append(f"<span class='err'>{l}</span>")
                     elif "[WARN]"  in l: html_lines.append(f"<span class='warn'>{l}</span>")
                     elif "[OK]"    in l: html_lines.append(f"<span class='ok'>{l}</span>")
-                    else: html_lines.append(l)
+                    else: html_lines.append(f"<span class='info'>{l}</span>" if "[NODE]" in l else l)
                 
-                # Render terminal block with Javascript auto-scroll
-                st.markdown(
-                    f"<div class='log-box' id='terminal-log'>{'<br>'.join(html_lines)}</div>"
-                    f"""<script>
-                        var log = document.getElementById('terminal-log');
-                        if (log) {{ log.scrollTop = log.scrollHeight; }}
-                    </script>""",
-                    unsafe_allow_html=True
-                )
+                # Render terminal block with macOS window emulator wrapper
+                st.markdown(f"""
+                <div class="terminal-window">
+                    <div class="terminal-titlebar">
+                        <div class="terminal-dots">
+                            <span class="terminal-dot red"></span>
+                            <span class="terminal-dot yellow"></span>
+                            <span class="terminal-dot green"></span>
+                        </div>
+                        <div class="terminal-title">bash - CineFlow Live Output</div>
+                    </div>
+                    <div class="terminal-log-container">
+                        <div class="log-box" id="terminal-log">{"<br>".join(html_lines)}</div>
+                    </div>
+                </div>
+                <script>
+                    var log = document.getElementById('terminal-log');
+                    if (log) {{ log.scrollTop = log.scrollHeight; }}
+                </script>
+                """, unsafe_allow_html=True)
             except Exception:
                 pass
 
@@ -665,7 +769,7 @@ with tab_run:
 # ── Tab 3: Results Gallery ──
 with tab_results:
     if not st.session_state.parsed:
-        empty_state("📊", "No parsed episode to view", "Load an episode input package in the first tab to view generated audio and image galleries.")
+        empty_state("fa-solid fa-chart-column", "No parsed episode to view", "Load an episode input package in the first tab to view generated audio and image galleries.")
     else:
         root, ep = ep_root()
         voice_dir = root / "voice"
@@ -689,18 +793,19 @@ with tab_results:
         st.markdown("<br>### 🎙️ Narrator Voiceover Tracks", unsafe_allow_html=True)
         if wavs:
             for f in wavs:
-                with st.container():
-                    ca, cb = st.columns([4, 1])
-                    with ca:
-                        st.markdown(f"🔊 **Track:** `{f.name}`")
-                    with cb:
-                        st.caption(f"💾 Size: {f.stat().st_size/1024:.1f} KB")
-                    st.audio(str(f))
-                    st.markdown("<hr style='border-color: rgba(255,255,255,0.03); margin: 0.6rem 0;'>", unsafe_allow_html=True)
+                st.markdown(f"""
+                <div class="audio-card">
+                    <div class="audio-card-header">
+                        <span class="audio-card-title"><i class="fa-solid fa-file-audio" style="color: #8b5cf6; margin-right: 6px;"></i>Track: {f.name}</span>
+                        <span class="audio-card-meta"><i class="fa-solid fa-database" style="margin-right: 4px;"></i>{f.stat().st_size/1024:.1f} KB</span>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+                st.audio(str(f))
         else:
-            empty_state("🔊", "No voiceover tracks generated yet", "Run the voice pipeline tab or trigger the production agent to generate WAV narration.")
+            empty_state("fa-solid fa-microphone-lines", "No voiceover tracks generated yet", "Run the voice pipeline tab or trigger the production agent to generate WAV narration.")
 
-        st.markdown("<br>### 🖼️ Google Flow Image Assets", unsafe_allow_html=True)
+        st.markdown("<br>### 🖼️ Generated Visual Assets", unsafe_allow_html=True)
         if imgs:
             # Interactive hover-zoom layout grid
             cols = st.columns(4)
@@ -708,7 +813,7 @@ with tab_results:
                 with cols[i % 4]:
                     st.image(str(f), use_container_width=True, caption=f.name)
         else:
-            empty_state("🖼️", "No generated images found", "Generate images via browser automation to populate the visual library.")
+            empty_state("fa-solid fa-images", "No generated images found", "Generate images via browser automation to populate the visual library.")
 
         log_path = root / config.LOG_FILE
         if log_path.exists():

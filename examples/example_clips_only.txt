@@ -1,0 +1,96 @@
+VIDEO_TITLE: King Cobra – Ruler of the Jungle
+CHANNEL: Scales & Tails
+EPISODE: 13
+FORMAT: video
+
+VOICE: Enceladus
+VOICE_STYLE: cinematic whisper
+
+# ── Global Flow video defaults for this episode ───────────────────────────────
+# These override config.py for every [VIDEO_START] block in this file.
+# Individual clips can still override per-clip with CLIP_SECONDS / CLIP_ASPECT.
+FLOW_VIDEO_DURATION: 8s
+FLOW_VIDEO_ASPECT: 16:9
+FLOW_VIDEO_MODEL: Omni Flash
+FLOW_VIDEO_COUNT: 1x
+
+==========================================================
+SECTION 1
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 01
+CHAPTER_NAME: The Ruler Awakens
+Deep in the rainforests of Southeast Asia, a shadow stirs beneath the canopy.
+The king cobra — the world's longest venomous snake — begins its morning hunt.
+[CHAPTER_END]
+
+[VIDEO_START]
+CLIP_NUMBER: V01
+CLIP_SECONDS: 8
+TIMESTAMP: 0:00
+SCRIPT: Deep in the rainforests of Southeast Asia, a shadow stirs beneath the canopy.
+VIDEO_PROMPT: Cinematic slow-motion shot of a king cobra rising from dense jungle undergrowth, morning mist, golden light filtering through the canopy, ultra photorealistic, BBC Earth quality, 8K
+[VIDEO_END]
+
+[VIDEO_START]
+CLIP_NUMBER: V02
+CLIP_SECONDS: 8
+TIMESTAMP: 0:08
+SCRIPT: The king cobra — the world's longest venomous snake — begins its morning hunt.
+VIDEO_PROMPT: King cobra moving through the jungle floor, low angle tracking shot, dappled sunlight, slow motion, photorealistic wildlife documentary
+[VIDEO_END]
+
+==========================================================
+SECTION 2
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 02
+CHAPTER_NAME: The Strike
+The king cobra can rear up to one-third of its body height — tall enough to look
+a human in the eye. When it strikes, venom floods the victim's nervous system instantly.
+[CHAPTER_END]
+
+[VIDEO_START]
+CLIP_NUMBER: V03
+CLIP_SECONDS: 6
+TIMESTAMP: 0:18
+SCRIPT: The king cobra can rear up to one-third of its body height — tall enough to look a human in the eye.
+VIDEO_PROMPT: King cobra fully reared and hooded against a blurred jungle background, dramatic backlit silhouette, slow-motion hood flare, cinematic anamorphic lens, Planet Earth style
+[VIDEO_END]
+
+[VIDEO_START]
+CLIP_NUMBER: V04
+CLIP_SECONDS: 4
+TIMESTAMP: 0:24
+SCRIPT: When it strikes, venom floods the victim's nervous system instantly.
+VIDEO_PROMPT: Extreme slow-motion close-up of king cobra open-mouthed strike at camera, fangs glistening, venom droplet suspended mid-air, ultra-sharp 8K macro, dark dramatic background
+[VIDEO_END]
+
+==========================================================
+SECTION 3
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 03
+CHAPTER_NAME: The King's Domain
+The king cobra is the only snake species that builds a nest for its eggs.
+It is a devoted parent — guarding its clutch for months with lethal ferocity.
+[CHAPTER_END]
+
+[VIDEO_START]
+CLIP_NUMBER: V05
+CLIP_SECONDS: 8
+TIMESTAMP: 0:30
+SCRIPT: The king cobra is the only snake species that builds a nest for its eggs.
+VIDEO_PROMPT: King cobra coiled around a leaf-litter nest, eggs visible, soft dappled forest light, slow camera push-in, cinematic documentary realism
+[VIDEO_END]
+
+[VIDEO_START]
+CLIP_NUMBER: V06
+CLIP_SECONDS: 8
+TIMESTAMP: 0:38
+SCRIPT: It is a devoted parent — guarding its clutch for months with lethal ferocity.
+VIDEO_PROMPT: Female king cobra rearing up aggressively to defend nest, wide angle, stormy jungle atmosphere, dramatic colour grade, ultra photorealistic
+[VIDEO_END]

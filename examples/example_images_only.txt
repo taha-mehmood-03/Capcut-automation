@@ -1,0 +1,89 @@
+VIDEO_TITLE: Top 5 Deadliest Snakes on Earth
+CHANNEL: Scales & Tails
+EPISODE: 12
+FORMAT: video
+
+VOICE: Enceladus
+VOICE_STYLE: cinematic whisper
+
+==========================================================
+SECTION 1
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 01
+CHAPTER_NAME: Introduction
+The world's most venomous snakes have evolved killing machines
+refined over millions of years. Today we reveal the five deadliest.
+[CHAPTER_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 1
+TIMESTAMP: 0:00
+SCRIPT: The world's most venomous snakes have evolved killing machines refined over millions of years.
+IMAGE_PROMPT: Cinematic wide shot of a dense tropical jungle at golden hour, mist rising from the floor, dramatic shafts of light filtering through the canopy, ultra photorealistic, wildlife documentary style
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 2
+TIMESTAMP: 0:06
+SCRIPT: Today we reveal the five deadliest.
+IMAGE_PROMPT: Close-up macro shot of snake scales glistening under dappled sunlight, water droplets on emerald green scales, extreme detail, 8K wildlife photography
+[IMAGE_END]
+
+==========================================================
+SECTION 2
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 02
+CHAPTER_NAME: Number Five – The Black Mamba
+The black mamba is the fastest snake on Earth, reaching speeds
+of up to 12 miles per hour. Its venom can kill a human in 20 minutes.
+[CHAPTER_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 3
+TIMESTAMP: 0:12
+SCRIPT: The black mamba is the fastest snake on Earth, reaching speeds of up to 12 miles per hour.
+IMAGE_PROMPT: Black mamba snake in a striking S-curve pose on a dead tree branch, savanna background, dramatic side lighting, ultra sharp wildlife photography, shallow depth of field
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 4
+TIMESTAMP: 0:18
+SCRIPT: Its venom can kill a human in 20 minutes.
+IMAGE_PROMPT: Extreme macro of black mamba fangs dripping venom, dark dramatic background, bioluminescent venom droplet, ultra photorealistic, studio lighting
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 5
+TIMESTAMP: 0:24
+SCRIPT: Scientists call it nature's perfect predator.
+IMAGE_PROMPT: Black mamba hunting a mouse in slow motion, motion blur on the strike, cinematic 16mm grain effect, desaturated with a single teal highlight, documentary realism
+[IMAGE_END]
+
+==========================================================
+SECTION 3
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 03
+CHAPTER_NAME: Number One – The Inland Taipan
+Gram for gram, no snake on Earth produces more toxic venom.
+A single bite contains enough venom to kill 100 adult humans.
+[CHAPTER_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 6
+TIMESTAMP: 1:05
+SCRIPT: Gram for gram, no snake on Earth produces more toxic venom.
+IMAGE_PROMPT: Inland taipan coiled on cracked red Australian outback earth, golden hour backlight creates a halo around the scales, ultra telephoto compression, National Geographic style
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 7
+TIMESTAMP: 1:12
+SCRIPT: A single bite contains enough venom to kill 100 adult humans.
+IMAGE_PROMPT: Dramatic infographic-style illustration of venom lethality scale, dark background, neon red toxicity bar chart, one taipan bite vs 100 human silhouettes, cinematic composition
+[IMAGE_END]

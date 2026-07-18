@@ -1,0 +1,69 @@
+{
+  "transitions": [
+    {
+      "name": "Slow Fade",
+      "category": "transitions",
+      "is_default": true,
+      "fragment": {
+        "id": "18B081A8-BDA4-4472-83D6-9B382C757215",
+        "type": "transition",
+        "name": "Slow Fade",
+        "effect_id": "7623254477386075399",
+        "resource_id": "7623254477386075399",
+        "third_resource_id": "0",
+        "source_platform": 1,
+        "path": "C:/Users/pc vision/AppData/Local/CapCut/User Data/Cache/effect/7623254477386075399/b93db3cebccc1079f55e430836dea665",
+        "duration": 1000000,
+        "is_overlap": true,
+        "platform": "all",
+        "category_id": "123456",
+        "category_name": "Transitions",
+        "request_id": "202606271827160000000000003589EA4",
+        "is_ai_transition": false,
+        "video_path": "",
+        "task_id": ""
+      }
+    }
+  ],
+  "text_animations_in": [
+    {
+      "name": "Slide To Type",
+      "category": "material_animations",
+      "is_default": true,
+      "fragment": {
+        "id": "BA2C5898-8EFE-4d92-90E4-461EC0D01422",
+        "type": "sticker_animation",
+        "animations": [
+          {
+            "id": "7545724207062076673",
+            "type": "in",
+            "start": 0,
+            "duration": 500000,
+            "path": "C:/Users/pc vision/AppData/Local/CapCut/User Data/Cache/effect/7545724207062076673/b3416ddb3a46e4ab5949302e5d892838",
+            "platform": "all",
+            "resource_id": "7545724207062076673",
+            "third_resource_id": "0",
+            "source_platform": 1,
+            "name": "Slide To Type",
+            "category_id": "ruchang",
+            "category_name": "In",
+            "panel": "",
+            "material_type": "sticker",
+            "anim_adjust_params": null,
+            "request_id": "2026062801004145BA86EA8CE9B9BA0519"
+          }
+        ],
+        "multi_language_current": "none"
+      }
+    }
+  ],
+  "text_animations_out": [],
+  "text_animations_emphasis": [],
+  "video_effects": [],
+  "filters": [],
+  "color_curves": [],
+  "masks": [],
+  "blend_modes": [],
+  "audio_effects": [],
+  "fonts": []
+}

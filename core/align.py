@@ -50,29 +50,69 @@ def _content_set(text):
     return set(_content([w for w, _ in _words(text)]))
 
 
-def assign_chapters(images, chapters):
-    """Chapter index for each image (parallel to ``images``).
+def _speech_weight(script):
+    """Relative speaking-time weight for a script line — its word count
+    (including stopwords, since 'the'/'a' still take time to say). Used to
+    split an interpolated gap between confident anchors proportionally to how
+    long each line actually takes to narrate, instead of evenly by item count."""
+    return max(1, len(_words(script)))
 
-    Best content-word overlap, constrained so the chapter index never decreases
-    in image order (images and chapters both run front-to-back).
+
+def assign_chapters(images, chapters):
+    """Chapter index for each image (parallel to ``images``), by best OVERALL
+    content-word overlap under a non-decreasing constraint (images and
+    chapters both run front-to-back).
+
+    Uses dynamic programming rather than a greedy forward scan. A purely
+    greedy version ("advance to whichever chapter best matches THIS item,
+    never look back") has a fatal failure mode: one spurious early match
+    against a later chapter — easy with generic/recurring documentary
+    vocabulary, especially against a SHORT chapter whose raw word-overlap
+    isn't diluted by length — permanently excludes every earlier chapter from
+    every later item too, since the search range only ever moves forward.
+    Confirmed in production: a single early misfire collapsed 98 of 101
+    images/videos onto one 72-word outro chapter. The DP instead finds the
+    non-decreasing chapter sequence that maximizes TOTAL match quality across
+    every item at once, so one locally-tempting-but-wrong match gets
+    overridden whenever the globally better path scores higher overall.
     """
+    n, m = len(images), len(chapters)
+    if not n or not m:
+        return [0] * n
     chap_sets = [_content_set(c.get("text", "")) for c in chapters]
-    out = []
-    prev = 0
-    for img in images:
-        keys = set(_content([w for w, _ in _words(img.get("script", ""))]))
-        best, best_sc = prev, -1
-        for ci in range(prev, len(chapters)):
-            sc = len(keys & chap_sets[ci])
-            if sc > best_sc:
-                best_sc, best = sc, ci
-        out.append(best)
-        prev = best
+    img_keys  = [set(_content([w for w, _ in _words(img.get("script", ""))])) for img in images]
+    # Normalize by the ITEM's own key count (not raw overlap count) — same
+    # convention as locate_offset's confidence score — so a short chapter
+    # can't out-rank the true match purely by having a smaller denominator.
+    score = [
+        [len(img_keys[i] & chap_sets[c]) / max(1, len(img_keys[i])) for c in range(m)]
+        for i in range(n)
+    ]
+
+    dp = score[0][:]                      # dp[c] = best total score with item 0 at chapter c
+    choice = [[0] * m for _ in range(n)]  # choice[i][c] = the chapter item i-1 used to reach dp[i][c]
+    for i in range(1, n):
+        prefix_max, prefix_arg = dp[0], 0
+        new_dp = [0.0] * m
+        for c in range(m):
+            if dp[c] > prefix_max:
+                prefix_max, prefix_arg = dp[c], c
+            new_dp[c] = score[i][c] + prefix_max
+            choice[i][c] = prefix_arg
+        dp = new_dp
+
+    best_c = max(range(m), key=lambda c: dp[c])
+    out = [0] * n
+    out[n - 1] = best_c
+    for i in range(n - 1, 0, -1):
+        best_c = choice[i][best_c]
+        out[i - 1] = best_c
     return out
 
 
 def locate_offset(chapter_text, script, start_word):
-    """(word_index, char_offset, confidence) of ``script`` within ``chapter_text``.
+    """(word_index, char_offset, confidence, match_end_word) of ``script`` within
+    ``chapter_text``.
 
     Slides a window from ``start_word`` and scores by fraction of the line's
     content-word keys present, keeping the search monotonic within a chapter.
@@ -93,17 +133,20 @@ def locate_offset(chapter_text, script, start_word):
             break
     if best_i < 0:
         return None
-    return best_i, cw[best_i][1], best_sc
+    return best_i, cw[best_i][1], best_sc, best_i + span
 
 
 def script_anchored_timings(chapters, images, chapter_durs_us, min_dur_us=200_000, conf=0.5):
     """Map image number -> (start_us, duration_us) anchored to the narration.
 
     ``chapter_durs_us`` is the measured audio length of each chapter, in order.
-    Returns {} if there is nothing usable (caller then falls back).
+    Returns ``(timings, flagged)`` — ``flagged`` lists image numbers whose
+    script line couldn't be confidently located (interpolated instead), same
+    contract as anchor_to_word_times. Returns ({}, [...]) if there is nothing
+    usable (caller then falls back further, e.g. to a filename grid).
     """
     if not images or not chapters or not chapter_durs_us:
-        return {}
+        return {}, [img.get("number") for img in images]
     n_ch = min(len(chapters), len(chapter_durs_us))
 
     # absolute time window for each chapter
@@ -118,6 +161,7 @@ def script_anchored_timings(chapters, images, chapter_durs_us, min_dur_us=200_00
 
     # per-image absolute start; None where the locate was low-confidence
     raw_starts = []
+    flagged = []
     cursor_word = {}
     for img, ci in zip(images, chap_of):
         ci = min(ci, n_ch - 1)
@@ -125,14 +169,17 @@ def script_anchored_timings(chapters, images, chapter_durs_us, min_dur_us=200_00
         sw = cursor_word.get(ci, 0)
         loc = locate_offset(text, img.get("script", ""), sw)
         if loc and loc[2] >= conf and len(text) > 0:
-            cursor_word[ci] = loc[0] + 1
+            cursor_word[ci] = loc[3]
             frac = loc[1] / len(_norm(text))
             raw_starts.append(starts[ci] + chapter_durs_us[ci] * min(frac, 0.999))
         else:
             raw_starts.append(None)  # interpolate below
+            flagged.append(img.get("number"))
 
-    # interpolate low-confidence anchors between their confident neighbours
-    starts_us = _interpolate(raw_starts, total)
+    # interpolate low-confidence anchors between their confident neighbours,
+    # proportionally to how long each item's own script takes to narrate
+    weights = [_speech_weight(img.get("script", "")) for img in images]
+    starts_us = _interpolate(raw_starts, total, weights)
 
     # enforce non-decreasing starts, then derive durations from the next start
     for i in range(1, len(starts_us)):
@@ -149,7 +196,7 @@ def script_anchored_timings(chapters, images, chapter_durs_us, min_dur_us=200_00
         nxt = int(round(starts_us[i + 1])) if i + 1 < len(images) else total
         dur = max(min_dur_us, nxt - s)
         timings[key] = (s, dur)
-    return timings
+    return timings, flagged
 
 
 def _text_word_times(text_norm_words, trans_words):
@@ -248,12 +295,13 @@ def anchor_to_word_times(chapters, images, caption_words, chapter_durs_us,
                     break
             if best_i >= 0 and best_sc >= conf:
                 raw[idx] = float(twt[best_i])
-                cursor[ci] = best_i + 1
+                cursor[ci] = best_i + span
                 located = True
         if not located:
             flagged.append(img.get("number"))
 
-    starts = _interpolate(raw, total)
+    weights = [_speech_weight(img.get("script", "")) for img in images]
+    starts = _interpolate(raw, total, weights)
     for i in range(1, len(starts)):
         if starts[i] < starts[i - 1]:
             starts[i] = starts[i - 1]
@@ -270,19 +318,39 @@ def anchor_to_word_times(chapters, images, caption_words, chapter_durs_us,
     return timings, flagged
 
 
-def _interpolate(values, total):
-    """Replace None entries by linear interpolation between known neighbours."""
+def _interpolate(values, total, weights=None):
+    """Replace None entries by interpolation between known neighbours,
+    proportional to ``weights`` (defaults to even spacing when omitted).
+
+    ``weights`` should be each item's relative speaking-time weight (see
+    ``_speech_weight``) — this makes an interpolated item's resulting DURATION
+    reflect how long its own script actually takes to narrate, instead of an
+    even split of whatever gap happens to fall between two confident anchors
+    (which could otherwise hand a 6-word line the same multi-minute slice as
+    its neighbours purely because they landed in the same low-confidence run).
+    """
     out = list(values)
     n = len(out)
-    # anchor the ends so interpolation has bounds
+    weights = list(weights) if weights else [1.0] * n
+    # anchor the start so interpolation has a lower bound
     first = next((i for i, v in enumerate(out) if v is not None), None)
     if first is None:
-        # nothing located — spread evenly across the whole timeline
-        return [total * i / n for i in range(n)]
+        # nothing located — spread proportionally to weights across the whole timeline
+        tw = sum(weights) or n
+        result, cum = [], 0.0
+        for w in weights:
+            result.append(total * cum / tw)
+            cum += w
+        return result
     if out[0] is None:
         out[0] = 0.0
-    if out[-1] is None:
-        out[-1] = float(total)
+    # Deliberately do NOT anchor out[-1] to total: these are segment START
+    # times, so forcing the last unlocated image to start AT the audio end
+    # made it flash for the minimum duration while the previous image
+    # stretched over its narration. Trailing Nones are instead interpolated
+    # proportionally to weight between the last confident anchor and total
+    # (hi = total below), so every trailing image still gets a fair share of
+    # the remaining time, sized to how much it actually has to say.
     i = 0
     while i < n:
         if out[i] is not None:
@@ -293,8 +361,118 @@ def _interpolate(values, total):
             j += 1
         lo = out[i - 1]
         hi = out[j] if j < n else float(total)
-        gap = j - (i - 1)
+        # Distribute [lo, hi] proportionally to speaking-time weight, covering
+        # the confident anchor at i-1 through the last flagged item j-1 (mirrors
+        # the even-split's span of j-(i-1) equal pieces when weights are uniform).
+        run_weights = weights[i - 1:j]
+        tw = sum(run_weights) or len(run_weights)
+        cum = run_weights[0]
         for k in range(i, j):
-            out[k] = lo + (hi - lo) * (k - (i - 1)) / gap
+            out[k] = lo + (hi - lo) * cum / tw
+            cum += weights[k]
         i = j
     return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Clip-duration enforcement post-pass
+# ─────────────────────────────────────────────────────────────────────────────
+
+def resolve_clip_source_us(item: dict, episode_meta: dict, cfg=None) -> int | None:
+    """Return the expected source duration in microseconds for a video clip.
+
+    Priority chain (highest wins):
+      1. Per-clip ``clip_seconds`` parsed from CLIP_SECONDS field in the txt.
+      2. Episode-level ``flow_video_duration`` from the txt header
+         (e.g. ``FLOW_VIDEO_DURATION: 8s``).
+      3. ``config.FLOW_VIDEO_DURATION`` from config.py.
+      4. Hard fallback: 4 s.
+
+    Returns ``None`` for non-video items (callers must skip them).
+    """
+    if item.get("media_type") != "video":
+        return None
+
+    # 1. Per-clip
+    cs = item.get("clip_seconds")
+    if cs is not None:
+        try:
+            return max(1, int(round(float(cs) * 1_000_000)))
+        except (TypeError, ValueError):
+            pass
+
+    # 2. Episode meta
+    ev = episode_meta.get("flow_video_duration") if episode_meta else None
+    if ev is not None:
+        try:
+            import re as _re
+            n = float(_re.match(r"[\d.]+", str(ev).strip()).group())
+            return max(1, int(round(n * 1_000_000)))
+        except (AttributeError, TypeError, ValueError):
+            pass
+
+    # 3. config.py
+    if cfg is not None:
+        cv = getattr(cfg, "FLOW_VIDEO_DURATION", None)
+        if cv is not None:
+            try:
+                import re as _re
+                n = float(_re.match(r"[\d.]+", str(cv).strip()).group())
+                return max(1, int(round(n * 1_000_000)))
+            except (AttributeError, TypeError, ValueError):
+                pass
+
+    # 4. Hardcoded fallback
+    return 4_000_000
+
+
+def enforce_clip_durations(images: list[dict], timings: dict,
+                           episode_meta: dict | None = None,
+                           cfg=None) -> dict:
+    """Post-pass: ensure every video clip occupies at least its source duration
+    on the timeline.
+
+    When the text-anchor alignment allocates a slot shorter than the clip's
+    actual footage (e.g. a fast-narrated 4-word line paired with an 8-second
+    clip), this pass stretches the clip's ``duration_us`` to its source length
+    and shifts all subsequent item start times forward by the same amount.
+    Start times of clips that are already long enough are untouched.
+
+    ``timings``   – {image_number: (start_us, duration_us)} from anchor_to_word_times
+    ``images``    – the parsed images list (for media_type + clip_seconds lookups)
+    ``episode_meta`` – state[\"meta\"] dict with optional flow_video_duration
+    ``cfg``       – the config module (for FLOW_VIDEO_DURATION fallback)
+
+    Returns a new timings dict (original is not mutated).
+    """
+    if not timings:
+        return timings
+
+    episode_meta = episode_meta or {}
+    items_by_num = {im["number"]: im for im in images}
+    # Work in timeline order (by start_us)
+    ordered_keys = sorted(timings.keys(), key=lambda k: timings[k][0])
+
+    new_timings = dict(timings)
+    cumulative_shift = 0  # total µs added so far (shifts all subsequent starts)
+
+    for key in ordered_keys:
+        s, d = new_timings[key]
+        s += cumulative_shift          # absorb any shift from earlier clips
+        item = items_by_num.get(key) or items_by_num.get(str(key))
+        if item is None:
+            new_timings[key] = (s, d)
+            continue
+
+        src_us = resolve_clip_source_us(item, episode_meta, cfg)
+        if src_us is None or d >= src_us:
+            # Not a video clip, or already long enough — just absorb the shift
+            new_timings[key] = (s, d)
+            continue
+
+        # Clip is shorter than its source footage — stretch it
+        extra = src_us - d
+        new_timings[key] = (s, src_us)
+        cumulative_shift += extra
+
+    return new_timings

@@ -1,0 +1,163 @@
+VIDEO_TITLE: The Most Dangerous Animals on Earth – Full Countdown
+CHANNEL: Scales & Tails
+EPISODE: 14
+FORMAT: video
+
+VOICE: Enceladus
+VOICE_STYLE: cinematic whisper
+
+# ── Global Flow video defaults for this episode ───────────────────────────────
+# Episode-wide video clip defaults — per-clip CLIP_SECONDS / CLIP_ASPECT
+# on individual [VIDEO_START] blocks override these.
+FLOW_VIDEO_DURATION: 8s
+FLOW_VIDEO_ASPECT: 16:9
+FLOW_VIDEO_MODEL: Omni Flash
+
+==========================================================
+SECTION 1  –  HOOK (uses a video clip for maximum impact)
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 01
+CHAPTER_NAME: The Most Dangerous
+What makes an animal truly dangerous? Venom, speed, or sheer size?
+Today we rank the deadliest creatures from every corner of the planet.
+[CHAPTER_END]
+
+# Opening clip — 6s dramatic hook, no narration image needed
+[VIDEO_START]
+CLIP_NUMBER: V01
+CLIP_SECONDS: 6
+CLIP_ASPECT: 16:9
+CLIP_MODEL: Omni Flash
+TIMESTAMP: 0:00
+SCRIPT: What makes an animal truly dangerous? Venom, speed, or sheer size?
+VIDEO_PROMPT: Cinematic montage-style shot, split screen of a cobra striking, a great white shark turning, and a saltwater crocodile lunging, dramatic music-video colour grade, 8K slow motion, BBC Earth style
+[VIDEO_END]
+
+# Static infographic-style image follows the hook
+[IMAGE_START]
+PROMPT_NUMBER: 1
+TIMESTAMP: 0:06
+SCRIPT: Today we rank the deadliest creatures from every corner of the planet.
+IMAGE_PROMPT: Dramatic dark-background countdown poster showing silhouettes of the world's most dangerous animals in a geometric grid layout, neon red accents, ultra sharp graphic design illustration
+[IMAGE_END]
+
+==========================================================
+SECTION 2  –  BUILD (mix of stills and clips)
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 02
+CHAPTER_NAME: Number Five – The Saltwater Crocodile
+The saltwater crocodile is the world's largest living reptile, reaching up to seven metres.
+It delivers the most powerful bite force ever measured in an animal — 3,700 pounds per square inch.
+Ancient, cold-blooded, and patient beyond measure, it is the apex predator of every waterway it inhabits.
+[CHAPTER_END]
+
+# Still image: habitat wide shot
+[IMAGE_START]
+PROMPT_NUMBER: 2
+TIMESTAMP: 0:15
+SCRIPT: The saltwater crocodile is the world's largest living reptile, reaching up to seven metres.
+IMAGE_PROMPT: Massive saltwater crocodile basking on a tropical riverbank at sunset, golden light reflecting off the water, ultra telephoto compression, National Geographic quality photograph
+[IMAGE_END]
+
+# Video clip: the bite
+[VIDEO_START]
+CLIP_NUMBER: V02
+CLIP_SECONDS: 8
+TIMESTAMP: 0:22
+SCRIPT: It delivers the most powerful bite force ever measured in an animal — 3,700 pounds per square inch.
+VIDEO_PROMPT: Saltwater crocodile lunging out of murky river water in extreme slow motion, massive jaws snapping shut, water explosion, dramatic cinematic colour grade, 8K ultra slow motion
+[VIDEO_END]
+
+# Still image: stat graphic
+[IMAGE_START]
+PROMPT_NUMBER: 3
+TIMESTAMP: 0:30
+SCRIPT: Ancient, cold-blooded, and patient beyond measure, it is the apex predator of every waterway it inhabits.
+IMAGE_PROMPT: Ancient crocodile eye close-up with golden vertical slit pupil, extreme macro, dark water reflection visible in iris, ultra photorealistic wildlife photography, 8K
+[IMAGE_END]
+
+==========================================================
+SECTION 3  –  ESCALATION (two clips back-to-back)
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 03
+CHAPTER_NAME: Number Two – The Box Jellyfish
+The box jellyfish carries enough venom to kill 60 adults simultaneously.
+Its tentacles — stretching up to three metres — trigger cardiac arrest within minutes.
+There is no antivenom. Survivors are extraordinarily rare.
+[CHAPTER_END]
+
+[VIDEO_START]
+CLIP_NUMBER: V03
+CLIP_SECONDS: 8
+TIMESTAMP: 0:38
+SCRIPT: The box jellyfish carries enough venom to kill 60 adults simultaneously.
+VIDEO_PROMPT: Box jellyfish drifting through crystal blue tropical water, tentacles trailing in slow motion, bioluminescent blue glow, ultra wide angle, hypnotic beauty hiding lethal danger, 8K nature documentary
+[VIDEO_END]
+
+[VIDEO_START]
+CLIP_NUMBER: V04
+CLIP_SECONDS: 4
+CLIP_MODEL: Omni Flash
+TIMESTAMP: 0:46
+SCRIPT: There is no antivenom. Survivors are extraordinarily rare.
+VIDEO_PROMPT: Extreme close-up of box jellyfish tentacle in crystal clear water, ultra macro, nematocysts visible as tiny luminous dots, eerie teal colour grade, slow motion drift
+[VIDEO_END]
+
+==========================================================
+SECTION 4  –  PEAK (still image for maximum shock hold)
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 04
+CHAPTER_NAME: Number One – The Mosquito
+No animal on Earth has killed more humans. The mosquito — responsible for malaria,
+dengue, and yellow fever — claims over a million lives every year. It is the deadliest
+creature to have ever existed.
+[CHAPTER_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 4
+TIMESTAMP: 0:52
+SCRIPT: No animal on Earth has killed more humans.
+IMAGE_PROMPT: Photorealistic extreme macro of a mosquito on human skin, feeding, surrounded by a glowing red data visualisation showing one million deaths per year, dramatic dark background, 8K scientific photography
+[IMAGE_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 5
+TIMESTAMP: 0:58
+SCRIPT: The mosquito — responsible for malaria, dengue, and yellow fever — claims over a million lives every year.
+IMAGE_PROMPT: Dramatic dark infographic showing world map heat-mapped in blood red for mosquito-borne disease deaths, mosquito silhouette centred, glowing data labels, cinematic composition
+[IMAGE_END]
+
+==========================================================
+SECTION 5  –  OUTRO (video clip for cinematic close)
+==========================================================
+
+[CHAPTER_START]
+CHAPTER_NUMBER: 05
+CHAPTER_NAME: Respect the Wild
+Nature is not cruel. It simply obeys the rules of survival that have governed this
+planet for four billion years. These animals are not monsters — they are masterpieces.
+[CHAPTER_END]
+
+[VIDEO_START]
+CLIP_NUMBER: V05
+CLIP_SECONDS: 8
+CLIP_ASPECT: 16:9
+TIMESTAMP: 1:05
+SCRIPT: Nature is not cruel. It simply obeys the rules of survival that have governed this planet for four billion years.
+VIDEO_PROMPT: Wide angle aerial drone shot pulling back over an untouched jungle canopy at golden hour, shafts of light, morning mist, vast and ancient, cinematic colour grade, BBC Planet Earth quality
+[VIDEO_END]
+
+[IMAGE_START]
+PROMPT_NUMBER: 6
+TIMESTAMP: 1:13
+SCRIPT: These animals are not monsters — they are masterpieces.
+IMAGE_PROMPT: Collage of all five animals — crocodile, box jellyfish, king cobra, black mamba, mosquito — arranged beautifully around a glowing nature mandala, dark background, premium documentary end card design
+[IMAGE_END]
