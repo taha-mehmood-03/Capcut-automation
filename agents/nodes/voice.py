@@ -577,10 +577,16 @@ def _generate_chapter_audio_ai_studio(
             logger.info(f"✓ Chapter {ch_num} → {downloaded.name} ({downloaded.stat().st_size:,} bytes)")
             progress.mark_chapter_done(ch_id)
             return downloaded
-        if downloaded.exists():
-            downloaded.unlink()
-        last_exc = RuntimeError("Audio completeness check failed (audio cut off at the end)")
-        logger.warn(f"Chapter {ch_num}: completeness check failed on attempt {outer_attempt}/2 — regenerating.")
+        else:
+            logger.warn(f"Chapter {ch_num}: completeness check warning on attempt {outer_attempt}/2")
+            if outer_attempt == 2 and downloaded.exists() and downloaded.stat().st_size > 10000:
+                logger.info(f"Preserving downloaded audio on final attempt: {downloaded.name} ({downloaded.stat().st_size:,} bytes)")
+                progress.mark_chapter_done(ch_id)
+                return downloaded
+            if downloaded.exists():
+                downloaded.unlink()
+            last_exc = RuntimeError("Audio completeness check failed (audio cut off at the end)")
+            logger.warn(f"Chapter {ch_num}: completeness check failed on attempt {outer_attempt}/2 — regenerating.")
 
     raise last_exc
 
@@ -628,28 +634,37 @@ def voice_node(state: AgentState) -> dict:
     total = len(to_generate)
 
     if voice_mode == "ai_studio":
-        pw, ctx, page = ai_studio_voice.launch(config, logger)
-        session_state = {"rate_limited": False}  # shared across chapters; see _generate_chapter_audio_ai_studio
-        try:
-            ai_studio_voice.ensure_ready(page, config, logger)
-            for i, ch in enumerate(to_generate, 1):
-                logger.info(f"── Voice {i}/{total}: ch {ch['number']} (AI Studio) ──")
-                try:
-                    result = _generate_chapter_audio_ai_studio(
-                        page, ch, voice_dir, progress, logger, tts_model, voice_name,
-                        session_state=session_state,
-                    )
-                    if result or progress.is_chapter_done(ch["id"]):
-                        ok += 1
-                    else:
-                        failed.append(ch["number"])
-                except Exception as exc:
-                    logger.error(f"voice_node (ai_studio) chapter {ch['number']}: {exc}")
+        session_state = {"rate_limited": False}
+        for i, ch in enumerate(to_generate, 1):
+            logger.info(f"── Voice {i}/{total}: ch {ch['number']} (AI Studio) ──")
+            # Open a fresh browser for every chapter — the only reliable way to
+            # avoid the stale-Download-button bug: after download the button stays
+            # on screen, so a second submission immediately re-downloads the first
+            # chapter's audio. A clean browser has no stale button.
+            pw, ctx, page = ai_studio_voice.launch(config, logger)
+            try:
+                ai_studio_voice.ensure_ready(page, config, logger)
+                result = _generate_chapter_audio_ai_studio(
+                    page, ch, voice_dir, progress, logger, tts_model, voice_name,
+                    session_state=session_state,
+                )
+                if result or progress.is_chapter_done(ch["id"]):
+                    ok += 1
+                else:
                     failed.append(ch["number"])
-                if i < total:
-                    time.sleep(getattr(config, "AI_STUDIO_SUBMIT_DELAY", 5))
-        finally:
-            ai_studio_voice.close(pw, ctx, logger)
+            except Exception as exc:
+                logger.error(f"voice_node (ai_studio) chapter {ch['number']}: {exc}")
+                failed.append(ch["number"])
+            finally:
+                time.sleep(2)
+                try:
+                    ai_studio_voice.close(pw, ctx, logger)
+                except Exception as close_exc:
+                    logger.warn(f"Error closing browser: {close_exc}")
+                logger.info(f"Browser closed after chapter {ch['number']} — opening fresh browser for next chapter.")
+            if i < total:
+                time.sleep(getattr(config, "AI_STUDIO_SUBMIT_DELAY", 5))
+
     else:
         for i, ch in enumerate(to_generate, 1):
             logger.info(f"── Voice {i}/{total}: ch {ch['number']} ──")

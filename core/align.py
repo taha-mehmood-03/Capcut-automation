@@ -144,6 +144,11 @@ def script_anchored_timings(chapters, images, chapter_durs_us, min_dur_us=200_00
     script line couldn't be confidently located (interpolated instead), same
     contract as anchor_to_word_times. Returns ({}, [...]) if there is nothing
     usable (caller then falls back further, e.g. to a filename grid).
+
+    DIALOGUE_CLIP beats (``is_dialogue_clip=True``) have no narration: the
+    character's line is spoken inside the generated video clip, not by TTS.
+    They are placed as fixed-duration silent gaps immediately after the
+    previous beat ends, rather than being content-matched to narration text.
     """
     if not images or not chapters or not chapter_durs_us:
         return {}, [img.get("number") for img in images]
@@ -157,13 +162,15 @@ def script_anchored_timings(chapters, images, chapter_durs_us, min_dur_us=200_00
         t += d
     total = t
 
-    chap_of = assign_chapters(images, chapters[:n_ch])
+    # Separate narration beats from dialogue-gap beats
+    narration_images = [img for img in images if not img.get("is_dialogue_clip")]
+    chap_of = assign_chapters(narration_images, chapters[:n_ch])
 
-    # per-image absolute start; None where the locate was low-confidence
-    raw_starts = []
+    # per-image absolute start for NARRATION beats; None = low-confidence
+    raw_starts_narr = []
     flagged = []
     cursor_word = {}
-    for img, ci in zip(images, chap_of):
+    for img, ci in zip(narration_images, chap_of):
         ci = min(ci, n_ch - 1)
         text = chapters[ci].get("text", "") or ""
         sw = cursor_word.get(ci, 0)
@@ -171,31 +178,60 @@ def script_anchored_timings(chapters, images, chapter_durs_us, min_dur_us=200_00
         if loc and loc[2] >= conf and len(text) > 0:
             cursor_word[ci] = loc[3]
             frac = loc[1] / len(_norm(text))
-            raw_starts.append(starts[ci] + chapter_durs_us[ci] * min(frac, 0.999))
+            raw_starts_narr.append(starts[ci] + chapter_durs_us[ci] * min(frac, 0.999))
         else:
-            raw_starts.append(None)  # interpolate below
+            raw_starts_narr.append(None)
             flagged.append(img.get("number"))
 
-    # interpolate low-confidence anchors between their confident neighbours,
-    # proportionally to how long each item's own script takes to narrate
-    weights = [_speech_weight(img.get("script", "")) for img in images]
-    starts_us = _interpolate(raw_starts, total, weights)
+    weights_narr = [_speech_weight(img.get("script", "")) for img in narration_images]
+    starts_narr_us = _interpolate(raw_starts_narr, total, weights_narr)
 
-    # enforce non-decreasing starts, then derive durations from the next start
-    for i in range(1, len(starts_us)):
-        if starts_us[i] < starts_us[i - 1]:
-            starts_us[i] = starts_us[i - 1]
+    for i in range(1, len(starts_narr_us)):
+        if starts_narr_us[i] < starts_narr_us[i - 1]:
+            starts_narr_us[i] = starts_narr_us[i - 1]
 
+    # Build a lookup: narration beat number -> start_us
+    narr_idx = 0
+    narr_start_map = {}
+    for img in narration_images:
+        try:
+            narr_start_map[int(img.get("number"))] = starts_narr_us[narr_idx]
+        except (TypeError, ValueError):
+            pass
+        narr_idx += 1
+
+    # Assign timings for ALL beats in document order.
+    # DIALOGUE_CLIP gaps are pinned to the end of the previous beat.
     timings = {}
+    prev_end_us = 0
     for i, img in enumerate(images):
         try:
             key = int(img.get("number"))
         except (TypeError, ValueError):
             continue
-        s = int(round(starts_us[i]))
-        nxt = int(round(starts_us[i + 1])) if i + 1 < len(images) else total
-        dur = max(min_dur_us, nxt - s)
-        timings[key] = (s, dur)
+
+        if img.get("is_dialogue_clip"):
+            # Silent gap: starts where the previous beat ended, lasts clip_seconds
+            gap_us = max(min_dur_us, int(img.get("clip_seconds", 4.0) * 1_000_000))
+            s = prev_end_us
+            timings[key] = (s, gap_us)
+            prev_end_us = s + gap_us
+        else:
+            s = int(round(narr_start_map.get(key, prev_end_us)))
+            # Determine next narration beat start to compute duration
+            nxt_keys = [
+                int(im.get("number"))
+                for im in images[i + 1:]
+                if not im.get("is_dialogue_clip")
+            ]
+            if nxt_keys and nxt_keys[0] in narr_start_map:
+                nxt = int(round(narr_start_map[nxt_keys[0]]))
+            else:
+                nxt = total
+            dur = max(min_dur_us, nxt - s)
+            timings[key] = (s, dur)
+            prev_end_us = s + dur
+
     return timings, flagged
 
 
@@ -248,6 +284,10 @@ def anchor_to_word_times(chapters, images, caption_words, chapter_durs_us,
     (best content-word window, monotonic) and take the real time at that word.
     Matching against the script text (the source of the paraphrases) is more
     reliable than matching the paraphrase to the raw transcript.
+
+    DIALOGUE_CLIP beats (``is_dialogue_clip=True``) are silent gaps — the character
+    speaks inside the generated video clip, not via TTS.  They are pinned to the
+    end of the previous beat rather than content-matched to any narration text.
     """
     if not images or not caption_words or not chapters or not chapter_durs_us:
         return {}, [img.get("number") for img in images]
@@ -267,7 +307,9 @@ def anchor_to_word_times(chapters, images, caption_words, chapter_durs_us,
                 chap_trans[ci].append((_norm(w[0]).strip(), w[1]))
                 break
 
-    chap_of = assign_chapters(images, chapters[:n_ch])
+    # Only assign narration beats to chapters (dialogue gaps have no script)
+    narration_images = [img for img in images if not img.get("is_dialogue_clip")]
+    chap_of = assign_chapters(narration_images, chapters[:n_ch])
 
     # per chapter: script-text words + their real times
     prep = {}
@@ -277,8 +319,12 @@ def anchor_to_word_times(chapters, images, caption_words, chapter_durs_us,
         twt = _text_word_times(tnorm, chap_trans[ci])
         prep[ci] = (tnorm, twt)
 
-    raw, flagged, cursor = [None] * len(images), [], {}
-    for idx, (img, ci) in enumerate(zip(images, chap_of)):
+    # Build a raw start time for each NARRATION beat
+    narr_raw = [None] * len(narration_images)
+    flagged = []
+    cursor = {}
+    narr_iter = enumerate(zip(narration_images, chap_of))
+    for idx, (img, ci) in narr_iter:
         ci = min(ci, n_ch - 1)
         tnorm, twt = prep[ci]
         keys = _content([w for w, _ in _words(img.get("script", ""))])[:6]
@@ -294,27 +340,56 @@ def anchor_to_word_times(chapters, images, caption_words, chapter_durs_us,
                 if best_sc == 1.0:
                     break
             if best_i >= 0 and best_sc >= conf:
-                raw[idx] = float(twt[best_i])
+                narr_raw[idx] = float(twt[best_i])
                 cursor[ci] = best_i + span
                 located = True
         if not located:
             flagged.append(img.get("number"))
 
-    weights = [_speech_weight(img.get("script", "")) for img in images]
-    starts = _interpolate(raw, total, weights)
-    for i in range(1, len(starts)):
-        if starts[i] < starts[i - 1]:
-            starts[i] = starts[i - 1]
+    weights_narr = [_speech_weight(img.get("script", "")) for img in narration_images]
+    narr_starts = _interpolate(narr_raw, total, weights_narr)
+    for i in range(1, len(narr_starts)):
+        if narr_starts[i] < narr_starts[i - 1]:
+            narr_starts[i] = narr_starts[i - 1]
 
+    # Lookup: narration beat number -> start_us
+    narr_start_map = {}
+    for ni, img in enumerate(narration_images):
+        try:
+            narr_start_map[int(img.get("number"))] = narr_starts[ni]
+        except (TypeError, ValueError):
+            pass
+
+    # Assign timings for ALL beats in document order.
+    # DIALOGUE_CLIP gaps are pinned to the end of the previous beat.
     timings = {}
+    prev_end_us = 0
     for i, img in enumerate(images):
         try:
             key = int(img.get("number"))
         except (TypeError, ValueError):
             continue
-        s = int(round(starts[i]))
-        nxt = int(round(starts[i + 1])) if i + 1 < len(images) else total
-        timings[key] = (s, max(min_dur_us, nxt - s))
+
+        if img.get("is_dialogue_clip"):
+            gap_us = max(min_dur_us, int(img.get("clip_seconds", 4.0) * 1_000_000))
+            s = prev_end_us
+            timings[key] = (s, gap_us)
+            prev_end_us = s + gap_us
+        else:
+            s = int(round(narr_start_map.get(key, prev_end_us)))
+            nxt_keys = [
+                int(im.get("number"))
+                for im in images[i + 1:]
+                if not im.get("is_dialogue_clip")
+            ]
+            if nxt_keys and nxt_keys[0] in narr_start_map:
+                nxt = int(round(narr_start_map[nxt_keys[0]]))
+            else:
+                nxt = total
+            dur = max(min_dur_us, nxt - s)
+            timings[key] = (s, dur)
+            prev_end_us = s + dur
+
     return timings, flagged
 
 

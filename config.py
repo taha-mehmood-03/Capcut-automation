@@ -21,13 +21,13 @@ PROJECT_ROOT = Path(__file__).parent
 OUTPUT_DIR = PROJECT_ROOT / "output"
 
 # Voice / delivery settings
-VOICE_NAME = "Enceladus"
+VOICE_NAME = "Zephyr"
 # delivery style (e.g. "whisper", "engaging storytelling", "newscaster")
-VOICE_STYLE = "whisper"
+VOICE_STYLE = "Whisper"
 # pace (e.g. "natural", "slow", "fast")
-VOICE_PACE = "natural"
-# accent / locale hint (e.g. "american", "british")
-VOICE_ACCENT = "american"
+VOICE_PACE = "Natural"
+# accent / locale hint (e.g. "Neutral", "American", "British")
+VOICE_ACCENT = "Neutral"
 
 # Optional legacy prompt text kept for compatibility. The TTS flow now sends
 # the chapter text directly and relies on the Gemini model's configured voice
@@ -64,7 +64,7 @@ AI_STUDIO_PROFILE_DIR = PROJECT_ROOT / "browser_profile_ai_studio"
 # port-binding dance. Set back to "http://127.0.0.1:9222" to re-enable CDP.
 AI_STUDIO_CDP_URL = ""
 AI_STUDIO_SUBMIT_DELAY = 2   # seconds to wait after each submit before the next
-AI_STUDIO_TIMEOUT = 180      # max seconds to wait for generation to finish
+AI_STUDIO_TIMEOUT = 600      # max seconds to wait for generation to finish (10 min)
 # Transient failures (slow generation, one-off network errors like HTTP/3
 # blips, or the "Http response at 400/500 level" error banner — often
 # rate-limiting) are retried THIS MANY TIMES within the same browser session
@@ -81,12 +81,21 @@ AI_STUDIO_MAX_ATTEMPTS = 3
 IMAGE_MODE = "flow"
 
 GOOGLE_FLOW_URL = "https://labs.google/fx/tools/flow"
-FLOW_PROFILE_DIR = PROJECT_ROOT / "browser_profile"
+FLOW_PROFILE_DIR = PROJECT_ROOT / "browser_profile_7"
 # Multiple logged-in Chrome profiles (one per Google account). Video generation
 # costs credits; when a clip fails (commonly: credits exhausted on the current
 # account) the agent closes the browser and retries the same clip on the next
-# profile, cycling through all of them. First entry is the primary profile.
+# profile, cycling through all of them. Fresh/unused profiles are listed first.
 FLOW_PROFILE_DIRS = [
+    PROJECT_ROOT / "browser_profile_11",
+    PROJECT_ROOT / "browser_profile_7",
+    PROJECT_ROOT / "browser_profile_8",
+    PROJECT_ROOT / "browser_profile_9",
+    PROJECT_ROOT / "browser_profile_10",
+    
+    PROJECT_ROOT / "browser_profile_12",
+    PROJECT_ROOT / "browser_profile_13",
+    PROJECT_ROOT / "browser_profile",
     PROJECT_ROOT / "browser_profile_2",
     PROJECT_ROOT / "browser_profile_3",
     PROJECT_ROOT / "browser_profile_4",
@@ -96,18 +105,26 @@ FLOW_PROFILE_DIRS = [
 FLOW_SUBMIT_DELAY = 2        # seconds to wait after each submit before the next
 FLOW_DOWNLOAD_RES = "1K"     # download resolution — 1K only (agent never uses the 2K upscale path)
 FLOW_NEWEST_FIRST = True     # does Flow show the newest image first in the grid?
-IMAGE_TIMEOUT = 40           # max seconds to wait for an image to finish generating —
-                             # real successful generations complete in ~20-32s per logs;
-                             # a stuck prompt fails fast and goes to the retry pass instead
+IMAGE_TIMEOUT = 90           # max seconds to wait for an image to finish generating —
+                             # peak server loads can take 40-60s; 90s prevents premature timeouts
+
+# ── Flow image generation (still image prompts — [IMAGE_START] blocks) ──
+FLOW_IMAGE_MODEL  = "Nano banana 2"  # model dropdown in Flow settings
+FLOW_IMAGE_ASPECT = "16:9"           # aspect ratio tab: "16:9", "9:16", "1:1", "4:3", "3:4"
+FLOW_IMAGE_COUNT  = "x1"             # outputs-per-prompt tab: "x1" / "x2" / "x4"
+FLOW_IMAGE_DOWNLOAD_RES = "1K"       # download resolution tab: "1K"
 
 # ── Flow video generation (prompts marked [VIDEO_START] in the input txt) ──
 # Which prompts become videos is derived from the txt (VIDEO blocks), not a count.
-FLOW_VIDEO_MODEL    = "Omni Flash"   # model dropdown entry in Flow's settings menu
+FLOW_VIDEO_MODEL    = "Omni 1.1 Flash"   # model dropdown entry in Flow's settings menu
 FLOW_VIDEO_ASPECT   = "16:9"         # aspect tab: "16:9" (LANDSCAPE) or "9:16" (PORTRAIT)
-FLOW_VIDEO_COUNT    = "1x"           # outputs-per-prompt tab
+FLOW_VIDEO_COUNT    = "x1"           # outputs-per-prompt tab: "x1" (single clip per prompt, prevents double 2x credit usage)
 FLOW_VIDEO_DURATION = "4s"           # duration tab: 4s / 6s / 8s / 10s
-FLOW_VIDEO_DOWNLOAD_RES = "720p"    # video download resolution: "1080p" (Upscaled) or "720p" (Original Size)
-VIDEO_TIMEOUT       = 300            # video generation is far slower than images
+FLOW_VIDEO_DOWNLOAD_RES = "720p"    # video download resolution: "720p" (Original Size)
+VIDEO_TIMEOUT       = 300            # video generation timeout
+FLOW_VIDEO_WINDOW   = 1            # 1 = strictly sequential (submit -> wait render -> download -> next prompt)
+FLOW_VIDEO_WORKERS  = 1            # 1 = single video lane worker (no multi-worker)
+
 
 BROWSER_HEADLESS = False
 BROWSER_SLOW_MO = 0          # slow-mo is a debugging aid; 250ms on EVERY Playwright
@@ -152,6 +169,7 @@ WHISPER_MODEL = "base.en"
 CAPCUT_CAPTION_ANIM = True      # slide-to-type entrance animation on captions
 CAPCUT_SFX = True               # whoosh sound effect on each image change
 CAPCUT_SFX_VOLUME = 0.6         # SFX loudness relative to narration (0..1)
+CAPCUT_SFX_PEAK_FRACTION = 0.5  # 0.5 = centered over cut (symmetrical swell & decay across the fade)
 
 # ── SFX Variant Paths ──
 # Set each to the absolute path of your SFX audio file (str or Path).

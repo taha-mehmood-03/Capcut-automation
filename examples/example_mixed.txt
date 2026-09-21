@@ -3,7 +3,7 @@ CHANNEL: Scales & Tails
 EPISODE: 14
 FORMAT: video
 
-VOICE: Enceladus
+VOICE: Zephyr
 VOICE_STYLE: cinematic whisper
 
 # ── Global Flow video defaults for this episode ───────────────────────────────
@@ -11,7 +11,7 @@ VOICE_STYLE: cinematic whisper
 # on individual [VIDEO_START] blocks override these.
 FLOW_VIDEO_DURATION: 8s
 FLOW_VIDEO_ASPECT: 16:9
-FLOW_VIDEO_MODEL: Omni Flash
+FLOW_VIDEO_MODEL: Omni 1.1 Flash
 
 ==========================================================
 SECTION 1  –  HOOK (uses a video clip for maximum impact)
@@ -29,7 +29,7 @@ Today we rank the deadliest creatures from every corner of the planet.
 CLIP_NUMBER: V01
 CLIP_SECONDS: 6
 CLIP_ASPECT: 16:9
-CLIP_MODEL: Omni Flash
+CLIP_MODEL: Omni 1.1 Flash
 TIMESTAMP: 0:00
 SCRIPT: What makes an animal truly dangerous? Venom, speed, or sheer size?
 VIDEO_PROMPT: Cinematic montage-style shot, split screen of a cobra striking, a great white shark turning, and a saltwater crocodile lunging, dramatic music-video colour grade, 8K slow motion, BBC Earth style
@@ -103,7 +103,7 @@ VIDEO_PROMPT: Box jellyfish drifting through crystal blue tropical water, tentac
 [VIDEO_START]
 CLIP_NUMBER: V04
 CLIP_SECONDS: 4
-CLIP_MODEL: Omni Flash
+CLIP_MODEL: Omni 1.1 Flash
 TIMESTAMP: 0:46
 SCRIPT: There is no antivenom. Survivors are extraordinarily rare.
 VIDEO_PROMPT: Extreme close-up of box jellyfish tentacle in crystal clear water, ultra macro, nematocysts visible as tiny luminous dots, eerie teal colour grade, slow motion drift

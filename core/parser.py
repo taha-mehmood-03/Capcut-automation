@@ -3,8 +3,206 @@ import re
 from pathlib import Path
 
 
+def parse_master_blocks(text: str) -> tuple[str, dict]:
+    """Extract master style block and master character blocks from script text.
+
+    Returns:
+        master_style (str): The global style prompt to embed word-for-word in every prompt.
+        character_blocks (dict): Dict of uppercase character key -> {
+            'name': str,
+            'alias': str,
+            'aliases': list[str],
+            'desc': str,
+            'full_block': str,
+        }
+    """
+    master_style = ""
+    character_blocks = {}
+
+    # 1. MASTER STYLE BLOCK
+    # Matches:
+    # MASTER STYLE BLOCK ...
+    # ====================
+    # <style text>
+    style_pattern = re.compile(
+        r"(?:MASTER\s+STYLE\s*(?:BLOCK)?|STYLE\s+BLOCK|GLOBAL\s+STYLE)"
+        r"(?:\s*\([^)]*\))?"
+        r"(?:\s*:\s*|\s*\n[=\-\s]*\n|\s*\n)"
+        r"(.*?)"
+        r"(?=\n[=\-]{4,}|\n(?:MASTER\s+CHARACTER|CHAPTER|BEAT|SECTION|CHANNEL|TYPE:|\Z))",
+        re.DOTALL | re.IGNORECASE,
+    )
+    sm = style_pattern.search(text)
+    if sm:
+        raw_style = sm.group(1).strip()
+        # Strip outer quotes if enclosed
+        if (raw_style.startswith('"') and raw_style.endswith('"')) or \
+           (raw_style.startswith("'") and raw_style.endswith("'")):
+            raw_style = raw_style[1:-1].strip()
+        paragraphs = [re.sub(r"\s+", " ", p).strip() for p in raw_style.split("\n\n") if p.strip()]
+        master_style = "\n\n".join(paragraphs)
+
+    # 2. MASTER CHARACTER BLOCKS
+    char_sec_pattern = re.compile(
+        r"(?:MASTER\s+CHARACTER\s*(?:BLOCKS?|PROMPTS?)?|CHARACTER\s+BLOCKS?)"
+        r"(?:\s*\([^)]*\))?"
+        r"(?:\s*:\s*|\s*\n[=\-\s]*\n|\s*\n)"
+        r"(.*?)"
+        r"(?=\n[=\-]{4,}|\n(?:MASTER\s+STYLE|CHAPTER|BEAT|SECTION|CHANNEL|TYPE:|\Z))",
+        re.DOTALL | re.IGNORECASE,
+    )
+    cm = char_sec_pattern.search(text)
+    if cm:
+        sec = cm.group(1).strip()
+        entries = re.split(r"\n\s*\n+", sec)
+        for entry in entries:
+            entry = entry.strip()
+            if not entry:
+                continue
+
+            # Case A: NAME (alias) — "desc" or NAME: "desc" or NAME - "desc"
+            m_char = re.match(
+                r"^([^—\-\:\n\[\]]+?)(?:\s*\(([^)]+)\))?\s*(?:[—–\-:]|—)\s*[\"\']?(.*?)[\"\']?$",
+                entry, re.DOTALL
+            )
+            if m_char:
+                main_name = m_char.group(1).strip()
+                alias_raw = m_char.group(2).strip() if m_char.group(2) else ""
+                desc = m_char.group(3).strip()
+                if (desc.startswith('"') and desc.endswith('"')) or (desc.startswith("'") and desc.endswith("'")):
+                    desc = desc[1:-1].strip()
+                desc = re.sub(r"\s+", " ", desc).strip()
+
+                aliases = []
+                if alias_raw:
+                    aliases.append(alias_raw)
+                    if alias_raw.lower().startswith("the "):
+                        aliases.append(alias_raw[4:].strip())
+                name_parts = main_name.split()
+                for p in name_parts:
+                    if len(p) >= 4 and p.upper() not in ["WITH", "FROM", "THAT"]:
+                        aliases.append(p)
+
+                character_blocks[main_name.upper()] = {
+                    "name": main_name,
+                    "alias": alias_raw,
+                    "aliases": list(set(aliases)),
+                    "desc": desc,
+                    "full_block": f"{main_name} — {desc}",
+                }
+                continue
+
+            # Case B: [NAME (alias)]\ndesc or [NAME]\ndesc
+            m_bracket = re.match(r"^\[([^\]]+)\]\s*(.*)$", entry, re.DOTALL)
+            if m_bracket:
+                header = m_bracket.group(1).strip()
+                desc = m_bracket.group(2).strip()
+                if (desc.startswith('"') and desc.endswith('"')) or (desc.startswith("'") and desc.endswith("'")):
+                    desc = desc[1:-1].strip()
+                desc = re.sub(r"\s+", " ", desc).strip()
+
+                m_alias = re.match(r"^([^(]+)(?:\s*\(([^)]+)\))?", header)
+                main_name = m_alias.group(1).strip() if m_alias else header
+                alias_raw = m_alias.group(2).strip() if (m_alias and m_alias.group(2)) else ""
+
+                aliases = []
+                if alias_raw:
+                    aliases.append(alias_raw)
+                    if alias_raw.lower().startswith("the "):
+                        aliases.append(alias_raw[4:].strip())
+                name_parts = main_name.split()
+                for p in name_parts:
+                    if len(p) >= 4:
+                        aliases.append(p)
+
+                character_blocks[main_name.upper()] = {
+                    "name": main_name,
+                    "alias": alias_raw,
+                    "aliases": list(set(aliases)),
+                    "desc": desc,
+                    "full_block": f"{main_name} — {desc}",
+                }
+
+    return master_style, character_blocks
+
+
+def enrich_prompt(
+    prompt: str,
+    script: str = "",
+    dialogue: str = "",
+    master_style: str = "",
+    character_blocks: dict = None,
+    speaker: str = "",
+) -> str:
+    """Enriches a prompt by embedding the master style block (word for word)
+    and any master character block(s) featured in the prompt/script/dialogue,
+    unless already present.
+    """
+    prompt = (prompt or "").strip()
+    if not master_style and not character_blocks:
+        return prompt
+
+    character_blocks = character_blocks or {}
+
+    # Check if style block is already present in prompt
+    has_style = False
+    if master_style:
+        style_clean = re.sub(r"[^a-zA-Z0-9]+", "", master_style.lower())[:35]
+        prompt_clean = re.sub(r"[^a-zA-Z0-9]+", "", prompt.lower())
+        if style_clean and style_clean in prompt_clean:
+            has_style = True
+
+    # Check which characters are featured and need embedding
+    combined_search_text = f"{prompt} {script} {dialogue} {speaker}"
+    chars_to_add = []
+    for ckey, cdata in character_blocks.items():
+        cname = cdata["name"]
+        is_featured = False
+        if re.search(r"\b" + re.escape(cname) + r"\b", combined_search_text, re.IGNORECASE):
+            is_featured = True
+        if not is_featured:
+            for al in cdata.get("aliases", []):
+                if re.search(r"\b" + re.escape(al) + r"\b", combined_search_text, re.IGNORECASE):
+                    is_featured = True
+                    break
+
+        if is_featured:
+            desc_clean = re.sub(r"[^a-zA-Z0-9]+", "", cdata["desc"].lower())[:35]
+            prompt_clean = re.sub(r"[^a-zA-Z0-9]+", "", prompt.lower())
+            if not desc_clean or desc_clean not in prompt_clean:
+                chars_to_add.append(cdata)
+
+    # Format characters block
+    char_block_str = ""
+    if chars_to_add:
+        if len(chars_to_add) == 1:
+            char_block_str = f"CHARACTER: {chars_to_add[0]['name']} — {chars_to_add[0]['desc']}"
+        else:
+            char_block_str = "CHARACTERS:\n" + "\n".join(f"{c['name']} — {c['desc']}" for c in chars_to_add)
+
+    # If style is already present, just append characters reference if missing
+    if has_style:
+        if char_block_str:
+            return f"{prompt}\n\n{char_block_str}"
+        return prompt
+
+    # Style block not yet present: construct complete prompt with style first
+    parts = []
+    if master_style:
+        parts.append(master_style)
+    if char_block_str:
+        parts.append(char_block_str)
+    if prompt:
+        parts.append(prompt)
+
+    return "\n\n".join(parts)
+
+
 def parse_input_file(filepath):
-    text = Path(filepath).read_text(encoding="utf-8")
+    # utf-8-sig automatically strips the UTF-8 BOM (\ufeff) if present,
+    # so ^ multiline anchors work correctly on all editors' output.
+    text = Path(filepath).read_text(encoding="utf-8-sig")
+
     lines = text.splitlines()
 
     metadata = {}
@@ -32,41 +230,54 @@ def parse_input_file(filepath):
             if title_candidate and title_candidate != raw_first:
                 metadata["video_title"] = title_candidate
 
+    # If still no title: check line 2 for a quoted episode title.
+    # e.g. line 1 = "KAHANIYAN — CHANNEL EPISODE PACKAGE"
+    #      line 2 = '"TEEN RAAHI AUR EK AAZMAISH"'
+    if "video_title" not in metadata and len(lines) > 1:
+        second = lines[1].strip()
+        quoted_m = re.match(r'^["\u201c\u2018](.+)["\u201d\u2019]$', second)
+        if quoted_m:
+            metadata["video_title"] = quoted_m.group(1).strip()
+
     # ── Channel ────────────────────────────────────────────────────────────────
     # 1. Explicit CHANNEL: or CHANNEL_NAME: key (always wins).
-    # 2. Header-line heuristic — only look at the very first line.
-    # 3. "Subscribe to <Channel Name>" anywhere in the body (used by Grateful
-    #    Hearts scripts as a sign-off, which is a reliable signal).
+    # 2. Header-line regex e.g. "THE ABYSS REPORT — EPISODE COMPLETE PACKAGE"
+    # 3. "Subscribe to <Channel Name>" anywhere in the body.
     # 4. Filename clues.
-    # Deliberately NOT doing a broad keyword search through the entire body text
-    # because stray mentions ("same as Scales and Tails") will misfire.
     channel_match = re.search(
         r"^(?:CHANNEL|CHANNEL_NAME):\s*(.+)", text, re.IGNORECASE | re.MULTILINE
     )
     if channel_match:
         raw_channel = channel_match.group(1).strip()
-        # Strip niche/sub-tags that follow " | " on the same line
-        # e.g. "Grateful Hearts | Niche: Emotional Fiction" → "Grateful Hearts"
         raw_channel = re.split(r"\s*\|\s*", raw_channel)[0].strip()
         metadata["channel"] = raw_channel
     else:
-        # "Subscribe to Grateful Hearts." / "Follow Grateful Hearts"
-        sub_match = re.search(
-            r"(?:Subscribe|Follow)\s+(?:to\s+)?([A-Z][A-Za-z &]+?)(?:\.|$)",
-            text, re.MULTILINE
+        # Header line pattern:
+        #   "THE ABYSS REPORT — EPISODE COMPLETE PACKAGE"  (— EPISODE)
+        #   "KAHANIYAN — CHANNEL EPISODE PACKAGE"           (— CHANNEL)
+        header_chan = re.search(
+            r"^(?:[^\w\s]*\s*)?([A-Za-z0-9 &']+?)\s*[-–—]+\s*(?:EPISODE|SHORT|EP|CHANNEL)",
+            lines[0] if lines else "", re.IGNORECASE
         )
-        if sub_match:
-            metadata["channel"] = sub_match.group(1).strip()
+        if header_chan:
+            metadata["channel"] = header_chan.group(1).strip()
         else:
-            filename_lower = Path(filepath).name.lower()
-            if "abyss" in filename_lower:
-                metadata["channel"] = "The Abyss Report"
-            elif "scales" in filename_lower:
-                metadata["channel"] = "Scales & Tails"
-            elif "grateful" in filename_lower:
-                metadata["channel"] = "Grateful Hearts"
+            sub_match = re.search(
+                r"(?:Subscribe|Follow)\s+(?:to\s+)?([A-Z][A-Za-z &]+?)(?:\.|$)",
+                text, re.MULTILINE
+            )
+            if sub_match:
+                metadata["channel"] = sub_match.group(1).strip()
             else:
-                metadata["channel"] = "Default Project"
+                filename_lower = Path(filepath).name.lower()
+                if "abyss" in filename_lower:
+                    metadata["channel"] = "The Abyss Report"
+                elif "scales" in filename_lower:
+                    metadata["channel"] = "Scales & Tails"
+                elif "grateful" in filename_lower:
+                    metadata["channel"] = "Grateful Hearts"
+                else:
+                    metadata["channel"] = "Default Project"
 
     # Convert channel name to safe directory name (lowercase snake_case)
     metadata["channel_dir"] = re.sub(
@@ -75,8 +286,9 @@ def parse_input_file(filepath):
 
     # ── Runtime ───────────────────────────────────────────────────────────────
     minutes_match = (
-        re.search(r"TOTAL_MINUTES:\s*(.+)", text, re.IGNORECASE) or
-        re.search(r"~(\d+[\d:]*)\s*runtime",  text, re.IGNORECASE)
+        re.search(r"TOTAL_MINUTES:\s*(.+)",   text, re.IGNORECASE) or
+        re.search(r"~(\d+[\d:]*)\s*minutes?",  text, re.IGNORECASE) or
+        re.search(r"~(\d+[\d:]*)\s*runtime",   text, re.IGNORECASE)
     )
     if minutes_match:
         metadata["total_minutes"] = minutes_match.group(1).strip()
@@ -95,8 +307,6 @@ def parse_input_file(filepath):
             metadata[key] = m.group(1).strip()
 
     # ── Per-episode Google Flow video overrides ────────────────────────────────
-    # These override config.py for the whole episode; individual [VIDEO_START]
-    # blocks can further override per-clip via CLIP_SECONDS / CLIP_ASPECT / CLIP_MODEL.
     _flow_keys = {
         "flow_video_duration": r"FLOW_VIDEO_DURATION",
         "flow_video_aspect":   r"FLOW_VIDEO_ASPECT",
@@ -108,19 +318,45 @@ def parse_input_file(filepath):
         if m:
             metadata[key] = m.group(1).strip()
 
-    # ── Episode number ─────────────────────────────────────────────────────────
-    ep_match = (
+    # ── Master Style & Master Character Blocks ─────────────────────────────────
+    master_style, master_character_blocks = parse_master_blocks(text)
+    metadata["master_style"] = master_style
+    metadata["master_character_blocks"] = master_character_blocks
+
+    # ── Episode number / slug ──────────────────────────────────────────────────
+    # Priority 1: explicit EPISODE_ID: <slug> key (strongest override)
+    ep_id_match = re.search(r"^EPISODE_ID:\s*(.+)$", text, re.IGNORECASE | re.MULTILINE)
+    # Priority 2: EPISODE: <word-or-number> on its own line e.g. "EPISODE: COMPLETE"
+    ep_word_match = re.search(r"^EPISODE:\s*([A-Za-z0-9_\-]+)\s*$", text, re.IGNORECASE | re.MULTILINE)
+    # Priority 3: header line e.g. "🐍 THE ABYSS REPORT — EPISODE COMPLETE PACKAGE"
+    header_ep_match = re.search(r"EPISODE\s+([A-Za-z0-9_\-]+)", lines[0] if lines else "", re.IGNORECASE)
+    # Priority 4: legacy inline "EPISODE 5" / "EP12" / "SHORT #1"
+    ep_num_match = (
         re.search(r"EPISODE\s+(\d+)", text, re.IGNORECASE) or
-        re.search(r"\bEP\s*(\d+)",   text, re.IGNORECASE) or
-        re.search(r"SHORT\s*#?\s*(\d+)", text, re.IGNORECASE)   # "SHORT #1"
+        re.search(r"\bEP\s*(\d+)",    text, re.IGNORECASE) or
+        re.search(r"SHORT\s*#?\s*(\d+)", text, re.IGNORECASE)
     )
-    # No explicit number → derive a stable id from the script content so two
-    # different unmarked episodes never share a folder/thread, while the same
-    # script re-uploaded still resumes its own state.
-    metadata["episode"] = (
-        ep_match.group(1) if ep_match
-        else hashlib.md5(text.encode("utf-8")).hexdigest()[:8]
-    )
+
+    if ep_id_match:
+        _raw = ep_id_match.group(1).strip()
+        metadata["episode"] = re.sub(r"[^a-zA-Z0-9_\-]", "_", _raw).strip("_") or "ep"
+    elif ep_word_match:
+        _raw = ep_word_match.group(1).strip()
+        metadata["episode"] = re.sub(r"[^a-zA-Z0-9_\-]", "_", _raw).strip("_") or "ep"
+    elif header_ep_match:
+        _raw = header_ep_match.group(1).strip()
+        # Discard generic suffix words that are not real episode identifiers
+        _raw = re.sub(r"^(?:PACKAGE|COMPLETE|FULL|PILOT)$", "", _raw, flags=re.IGNORECASE).strip()
+        _raw = re.sub(r"\s+PACKAGE$", "", _raw, flags=re.IGNORECASE).strip()
+        if _raw:
+            metadata["episode"] = re.sub(r"[^a-zA-Z0-9_\-]", "_", _raw).strip("_") or "ep"
+        # else fall through to ep_num_match / MD5
+    if "episode" not in metadata and ep_num_match:
+        metadata["episode"] = ep_num_match.group(1)
+    elif "episode" not in metadata:
+        # No explicit id → stable MD5 from content
+        metadata["episode"] = hashlib.md5(text.encode("utf-8")).hexdigest()[:8]
+
 
     # ── Format (long-form vs. shorts) ─────────────────────────────────────────
     # Detect "shorts" when:
@@ -191,6 +427,8 @@ def parse_input_file(filepath):
                 chapter_text.find("\nSECTION"),
                 chapter_text.find("\n---"),
                 chapter_text.find("[IMAGE_START]"),
+                chapter_text.find("[VIDEO_START]"),
+                chapter_text.find("[BEAT_START]"),
                 chapter_text.find("[CHAPTER_START]"),
             ]
             valid = [b for b in boundaries if b != -1]
@@ -242,7 +480,7 @@ def parse_input_file(filepath):
             name = re.sub(r"[^a-z0-9]+", "_", slug.lower()).strip("_")
 
             # Trim body at any section boundary that leaked in
-            for sentinel in ("===", "\nSECTION", "[IMAGE_START]", "[CHAPTER_START]"):
+            for sentinel in ("===", "\nSECTION", "[IMAGE_START]", "[VIDEO_START]", "[BEAT_START]", "[CHAPTER_START]"):
                 idx = body.find(sentinel)
                 if idx != -1:
                     body = body[:idx].strip()
@@ -265,10 +503,11 @@ def parse_input_file(filepath):
         )
         if sec5:
             body = sec5.group(1).strip()
-            for sentinel in ("[IMAGE_START]", "[VIDEO_START]", "[CHAPTER_START]", "\n==="):
+            for sentinel in ("[IMAGE_START]", "[VIDEO_START]", "[BEAT_START]", "[CHAPTER_START]", "\n==="):
                 idx = body.find(sentinel)
                 if idx != -1:
                     body = body[:idx].strip()
+
             if body:
                 title_slug = metadata.get("video_title", "narration")
                 title_slug = re.sub(
@@ -282,6 +521,265 @@ def parse_input_file(filepath):
                 })
 
     # ══════════════════════════════════════════════════════════════════════════
+    # Fallback 5 (chapters + images): Pipe-delimited beat format
+    # ─────────────────────────────────────────────────────────────────────────
+    # Handles input files structured as:
+    #
+    #   BEAT N | TYPE: VIDEO_CLIP (NARRATION) | DURATION: 8s
+    #   SCRIPT (Narrator): "Narration text here."
+    #   PROMPT: Painterly digital illustration...
+    #
+    # Also handles:
+    #   CHANNEL INTRO CARD (TYPE: VIDEO_CLIP) before Beat 1
+    #   TYPE parentheticals: VIDEO_CLIP (NARRATION), DIALOGUE_CLIP (VIDEO)
+    #   Duration variants:  "8s", "6s", "hold ~4s"
+    #   CHAPTER N — Name   divider lines between beats (used for chapter grouping)
+    # ══════════════════════════════════════════════════════════════════════════
+
+    _BEAT_HDR_RE = re.compile(
+        r"^(?:BEAT\s+(\d+)|CHANNEL\s+INTRO\s+CARD)\s*\|\s*TYPE:\s*([^|\n]+?)\s*\|\s*DURATION:\s*([^\n]+)",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    _beat_matches = list(_BEAT_HDR_RE.finditer(text))
+
+    # Only activate this fallback when beat headers are present AND the existing
+    # tag-block media extraction will find nothing (no [X_START] tags).
+    _has_beat_fmt = bool(_beat_matches) and not re.search(
+        r"\[(IMAGE|VIDEO|BEAT|CLIP|PROMPT)_START\]", text, re.IGNORECASE
+    )
+
+    if _has_beat_fmt:
+        _beat_images  = []
+        _beat_seen    = set()
+        _accumulated  = 0.0
+
+        def _parse_beat_duration(raw: str) -> float:
+            """Convert '8s', '6s', 'hold ~4s', '4' → float seconds."""
+            m = re.search(r"([\d.]+)", raw)
+            return float(m.group(1)) if m else 4.0
+
+        def _strip_speaker_label(raw: str) -> str:
+            """Remove speaker tag from SCRIPT value.
+            'SCRIPT (Narrator): "text"'  → 'text'
+            'SCRIPT (Rasheed, speaking directly): text' → 'text'
+            After the outer SCRIPT key is stripped, this cleans the rest.
+            """
+            # Remove optional (Speaker, notes): prefix
+            cleaned = re.sub(r"^\s*\([^)]*\)\s*:\s*", "", raw).strip()
+            # Unwrap surrounding quotes
+            if cleaned and cleaned[0] in ('"', '\u201c', '\u2018', "'"):
+                end_char = {'"': '"', '\u201c': '\u201d', '\u2018': '\u2019', "'": "'"}[cleaned[0]]
+                end_idx = cleaned.find(end_char, 1)
+                if end_idx != -1:
+                    cleaned = cleaned[1:end_idx]
+                else:
+                    cleaned = cleaned[1:]
+            return cleaned.strip()
+
+        # Build (beat_num_str, chapter_name) lookup by finding which CHAPTER
+        # divider precedes each beat in the document.
+        _chap_dividers = list(re.finditer(
+            r"^CHAPTER\s+(\d+)\s*[-–—]\s*([^\n(]+)",
+            text, re.IGNORECASE | re.MULTILINE
+        ))
+
+        def _chapter_for_pos(pos: int) -> tuple:
+            """Return (num_str, name_slug) for the chapter whose divider
+            immediately precedes document position `pos`."""
+            chap_num, chap_name = "00", "intro"
+            for cm in _chap_dividers:
+                if cm.start() <= pos:
+                    chap_num  = cm.group(1).strip().zfill(2)
+                    chap_name = re.sub(
+                        r"[^a-z0-9]+", "_",
+                        cm.group(2).strip().lower()
+                    ).strip("_")
+                else:
+                    break
+            return chap_num, chap_name
+
+        for _bi, _bm in enumerate(_beat_matches):
+            _full_hdr  = _bm.group(0)
+            _beat_num  = _bm.group(1)   # None for CHANNEL INTRO CARD
+            _type_raw  = _bm.group(2).strip()
+            _dur_raw   = _bm.group(3).strip()
+
+            # Determine beat number string
+            if _beat_num is None:
+                _num_str = "0"   # CHANNEL INTRO CARD → beat 0
+            else:
+                _num_str = str(int(_beat_num))
+
+            # Body window: from after this header to start of next header (or EOF)
+            _body_start = _bm.end()
+            _body_end   = _beat_matches[_bi + 1].start() if _bi + 1 < len(_beat_matches) else len(text)
+            _body       = text[_body_start:_body_end]
+
+            # Determine media type — strip parenthetical first
+            _type_core = re.sub(r"\s*\([^)]*\)", "", _type_raw).strip().upper()
+            _is_video  = _type_core in ("VIDEO_CLIP", "DIALOGUE_CLIP", "VIDEO", "CLIP") or \
+                         "VIDEO" in _type_core or "CLIP" in _type_core
+            _media_type = "video" if _is_video else "image"
+
+            # Duration
+            _clip_sec = _parse_beat_duration(_dur_raw)
+
+            # SCRIPT — find SCRIPT key then strip speaker label
+            _script_val = ""
+            _script_m = re.search(
+                r"^SCRIPT(?:\s*\([^)]*\))?\s*:\s*",
+                _body, re.IGNORECASE | re.MULTILINE
+            )
+            if _script_m:
+                _after_script = _body[_script_m.end():].strip()
+                # Collect until blank line or next keyword
+                _sv_lines = []
+                for _sl in _after_script.splitlines():
+                    _sl_s = _sl.strip()
+                    if not _sl_s:
+                        break
+                    if re.match(
+                        r"^(?:PROMPT|BEAT|CHAPTER|======)",
+                        _sl_s, re.IGNORECASE
+                    ):
+                        break
+                    _sv_lines.append(_sl_s)
+                _raw_script = " ".join(_sv_lines).strip()
+                _speaker = ""
+                _sp_m = re.search(r"^\s*\(([^,)]+)", _raw_script)
+                if _sp_m:
+                    _speaker = _sp_m.group(1).strip()
+                # The speaker label sits BEFORE the quoted text in the joined line;
+                # strip it. Pattern: optional (Speaker...): at start.
+                _script_val = _strip_speaker_label(_raw_script)
+                _script_val = re.sub(r"\s+", " ", _script_val).strip()
+
+            # PROMPT — everything from PROMPT: to blank line or next beat keyword
+            _prompt_val = ""
+            _prompt_m = re.search(
+                r"^PROMPT:\s*", _body, re.IGNORECASE | re.MULTILINE
+            )
+            if _prompt_m:
+                _after_prompt = _body[_prompt_m.end():].strip()
+                _pv_lines = []
+                for _pl in _after_prompt.splitlines():
+                    _pl_s = _pl.strip()
+                    if not _pl_s:
+                        break
+                    if re.match(
+                        r"^(?:BEAT\s+\d+|CHANNEL\s+INTRO|CHAPTER|======)",
+                        _pl_s, re.IGNORECASE
+                    ):
+                        break
+                    _pv_lines.append(_pl_s)
+                _prompt_val = " ".join(_pv_lines).strip()
+
+            # Timestamp from accumulated duration
+            _ts_m = int(_accumulated) // 60
+            _ts_s = int(_accumulated) % 60
+            _timestamp = f"{_ts_m}:{_ts_s:02d}"
+            _accumulated += _clip_sec
+
+            _beat_img = {
+                "number":     _num_str,
+                "media_type": _media_type,
+                "script":     _script_val,
+                "prompt":     _prompt_val,
+                "clip_seconds": _clip_sec,
+                "timestamp":  _timestamp,
+                "id":         f"{_num_str}_{_timestamp.replace(':', '-')}",
+                # Store original type string so downstream can distinguish
+                # DIALOGUE_CLIP from VIDEO_CLIP if needed
+                "beat_type":  _type_core,
+                "speaker":    _speaker,
+            }
+
+            # DIALOGUE_CLIP: the character speaks their own line INSIDE the
+            # generated video clip.  The narrator (TTS) is SILENT during this
+            # beat.  Store the spoken line in 'dialogue' for reference/prompting,
+            # blank 'script' so the voice + alignment pipeline skips it:
+            #   voice_node  → no chapter text contribution
+            #   align_node  → fixed-duration silent gap, not a narration anchor
+            if _type_core == "DIALOGUE_CLIP":
+                _beat_img["dialogue"]          = _script_val
+                _beat_img["script"]            = ""
+                _beat_img["is_dialogue_clip"]  = True
+
+            # Aspect from PROMPT (look for 16:9 / 9:16)
+            _asp = re.search(r"\b(16:9|9:16)\b", _prompt_val)
+            if _asp:
+                _beat_img["clip_aspect"] = _asp.group(1)
+
+            if _beat_img["id"] not in _beat_seen:
+                _beat_seen.add(_beat_img["id"])
+                _beat_images.append(_beat_img)
+
+        # Build chapters from beat SCRIPT lines grouped by chapter divider,
+        # but only if Fallbacks 1-4 produced nothing.
+        # Always rebuild chapter text from beats when the beat format is active.
+        # Fallback 2 already collected the CHAPTER N — Name dividers as chapters
+        # but with empty text bodies (because the body between dividers is raw
+        # beat blocks, not narration prose).  Replace those empty bodies here.
+        if _chap_dividers:
+            # Map each chapter divider to the beats whose headers fall between
+            # this divider and the next.
+            _chap_beat_scripts: dict[str, list] = {}
+            _chap_order = []
+            for _ci, _cm in enumerate(_chap_dividers):
+                _cn  = _cm.group(1).strip().zfill(2)
+                _cns = re.sub(
+                    r"[^a-z0-9]+", "_",
+                    _cm.group(2).strip().lower()
+                ).strip("_")
+                _cid = f"{_cn}_{_cns}"
+                _chap_beat_scripts[_cid] = []
+                _chap_order.append((_cn, _cns, _cid, _cm.start()))
+
+            for _bimg in _beat_images:
+                # Find which chapter owns this beat by position in _beat_matches
+                _bn = _bimg["number"]
+                _bpos = None
+                for _bm2 in _beat_matches:
+                    _n2 = _bm2.group(1)
+                    if _n2 is not None and str(int(_n2)) == _bn:
+                        _bpos = _bm2.start()
+                        break
+                if _bpos is None:
+                    continue
+                # Find owning chapter
+                _owner_cid = _chap_order[0][2] if _chap_order else None
+                for _co in _chap_order:
+                    if _co[3] <= _bpos:
+                        _owner_cid = _co[2]
+                    else:
+                        break
+                # DIALOGUE_CLIP beats have no narration — exclude from TTS chapter text
+                if _owner_cid and _bimg.get("script") and not _bimg.get("is_dialogue_clip"):
+                    _chap_beat_scripts[_owner_cid].append(_bimg["script"])
+
+            chapters = []   # replace Fallback 2's empty-body entries
+            for _cn, _cns, _cid, _ in _chap_order:
+                _body_text = " ".join(_chap_beat_scripts.get(_cid, []))
+                chapters.append({
+                    "number": _cn,
+                    "name":   _cns,
+                    "text":   _body_text,
+                    "id":     _cid,
+                })
+
+        # If still no chapters (e.g. no CHAPTER dividers in file), make one
+        if not chapters and _beat_images:
+            _all_scripts = " ".join(b["script"] for b in _beat_images if b.get("script"))
+            _slug = re.sub(r"[^a-z0-9]+", "_",
+                           metadata.get("video_title", "episode").lower()).strip("_")[:40]
+            chapters.append({
+                "number": "01",
+                "name":   _slug,
+                "text":   _all_scripts,
+                "id":     f"01_{_slug}",
+            })
+
+    # ══════════════════════════════════════════════════════════════════════════
     # Media extraction — [IMAGE_START]…[IMAGE_END] and [VIDEO_START]…[VIDEO_END]
     # tag blocks, kept in document order in a single list. VIDEO blocks carry a
     # VIDEO_PROMPT and become 8s Flow video clips; everything else downstream
@@ -289,7 +787,7 @@ def parse_input_file(filepath):
     # ══════════════════════════════════════════════════════════════════════════
     images = []
     image_blocks = list(re.finditer(
-        r"\[(IMAGE|VIDEO)_START\](.*?)\[\1_END\]", text, re.DOTALL
+        r"\[(IMAGE|VIDEO|BEAT|CLIP|PROMPT)_START\](.*?)\[\1_END\]", text, re.DOTALL
     ))
     seen_ids = set()
     video_count = 0
@@ -297,18 +795,29 @@ def parse_input_file(filepath):
     accumulated_seconds = 0.0
 
     for idx, match in enumerate(image_blocks):
-        kind = match.group(1)
+        tag_kind = match.group(1).upper()
         block = match.group(2)
         start_idx = match.start()
 
-        image = {"media_type": "video" if kind == "VIDEO" else "image"}
+        # Determine media type (video vs image)
+        type_m = re.search(r"TYPE:\s*([A-Za-z0-9_\-]+)", block, re.IGNORECASE)
+        type_val = type_m.group(1).upper() if type_m else ""
+        is_video = (tag_kind == "VIDEO") or ("VIDEO" in type_val) or ("CLIP" in type_val)
+        kind = "VIDEO" if is_video else "IMAGE"
+        image = {"media_type": "video" if is_video else "image"}
 
         # 1. Parse or auto-assign CLIP/PROMPT Number
-        num = re.search(r"(?:PROMPT|CLIP)_NUMBER:\s*(.+)", block)
+        num = (
+            re.search(r"#(?:0*)(\d+)", block) or
+            re.search(r"(?:PROMPT_NUMBER|CLIP_NUMBER|BEAT_NUMBER|NUMBER):\s*([^\n]+)", block, re.IGNORECASE)
+        )
         if num:
             raw_num = num.group(1).strip()
+            digits_only = re.sub(r"\D", "", raw_num)
+            if digits_only and raw_num.isdigit():
+                raw_num = str(int(digits_only))
         else:
-            if kind == "VIDEO":
+            if is_video:
                 video_count += 1
                 raw_num = f"V{video_count:02d}"
             else:
@@ -323,7 +832,7 @@ def parse_input_file(filepath):
             image["number"] = raw_num
 
         # 2. Parse or backward-resolve SCRIPT (robust multiline)
-        script_m = re.search(r"SCRIPT:\s*(.*)", block)
+        script_m = re.search(r"SCRIPT:\s*", block)
         if script_m:
             start_pos = script_m.end()
             script_body = block[start_pos:].strip()
@@ -339,13 +848,13 @@ def parse_input_file(filepath):
                     line_strip = line.strip()
                     if not line_strip:
                         break
-                    if re.match(r"^(?:PROMPT_NUMBER|CLIP_NUMBER|TIMESTAMP|CLIP_SECONDS|CLIP_ASPECT|CLIP_MODEL|CLIP_COUNT|IMAGE_PROMPT|VIDEO_PROMPT):", line_strip, re.IGNORECASE):
+                    if re.match(r"^(?:PROMPT_NUMBER|CLIP_NUMBER|BEAT_NUMBER|TIMESTAMP|TIME|DURATION|TYPE|CLIP_SECONDS|CLIP_ASPECT|CLIP_MODEL|CLIP_COUNT|IMAGE_PROMPT|VIDEO_PROMPT|PROMPT):", line_strip, re.IGNORECASE):
                         break
                     val_lines.append(line_strip)
                 script_val = " ".join(val_lines).strip()
             image["script"] = re.sub(r"\s+", " ", script_val)
         else:
-            # Look backward for SCRIPT (narration...): "..." or SCRIPT: "..."
+            # Look backward for SCRIPT
             preceding_text = text[:start_idx]
             script_header_matches = list(re.finditer(r"SCRIPT\s*(?:\([^)]+\))?:\s*", preceding_text, re.IGNORECASE))
             if script_header_matches:
@@ -364,7 +873,7 @@ def parse_input_file(filepath):
                         line_strip = line.strip()
                         if not line_strip:
                             break
-                        if re.match(r"^(?:SECTION|CHAPTER|\[IMAGE_START|\[VIDEO_START|PROMPT_NUMBER|CLIP_NUMBER|TIMESTAMP):", line_strip, re.IGNORECASE):
+                        if re.match(r"^(?:SECTION|CHAPTER|\[IMAGE_START|\[VIDEO_START|\[BEAT_START|PROMPT_NUMBER|CLIP_NUMBER|TIMESTAMP):", line_strip, re.IGNORECASE):
                             break
                         val_lines.append(line_strip)
                     script_val = " ".join(val_lines).strip()
@@ -372,63 +881,56 @@ def parse_input_file(filepath):
             else:
                 image["script"] = ""
 
-        # 3. Parse or auto-extract overrides (VIDEO blocks only)
-        if kind == "VIDEO":
-            _sec_m   = re.search(r"^CLIP_SECONDS:\s*(.+)$",  block, re.IGNORECASE | re.MULTILINE)
-            _asp_m   = re.search(r"^CLIP_ASPECT:\s*(.+)$",   block, re.IGNORECASE | re.MULTILINE)
-            _mod_m   = re.search(r"^CLIP_MODEL:\s*(.+)$",    block, re.IGNORECASE | re.MULTILINE)
-            _cnt_m   = re.search(r"^CLIP_COUNT:\s*(.+)$",    block, re.IGNORECASE | re.MULTILINE)
-            
-            if _sec_m:
-                try:
-                    raw_sec = _sec_m.group(1).strip()
-                    image["clip_seconds"] = float(re.match(r"[\d.]+", raw_sec).group())
-                except (AttributeError, ValueError):
-                    pass
-            else:
-                # Fallback: extract duration from block body (e.g., "exactly 10 seconds" or "10 seconds")
-                dur_match = re.search(r"\b(?:exactly\s+)?(\d+(?:\.\d+)?)\s*seconds\b", block, re.IGNORECASE)
-                if dur_match:
-                    image["clip_seconds"] = float(dur_match.group(1))
+        # 3. Parse overrides / duration
+        _sec_m = (
+            re.search(r"^CLIP_SECONDS:\s*(.+)$",  block, re.IGNORECASE | re.MULTILINE) or
+            re.search(r"DURATION:\s*(\d+(?:\.\d+)?)\s*s?", block, re.IGNORECASE)
+        )
+        _asp_m   = re.search(r"^CLIP_ASPECT:\s*(.+)$",   block, re.IGNORECASE | re.MULTILINE)
+        _mod_m   = re.search(r"^CLIP_MODEL:\s*(.+)$",    block, re.IGNORECASE | re.MULTILINE)
+        _cnt_m   = re.search(r"^CLIP_COUNT:\s*(.+)$",    block, re.IGNORECASE | re.MULTILINE)
+        
+        if _sec_m:
+            try:
+                raw_sec = _sec_m.group(1).strip()
+                image["clip_seconds"] = float(re.match(r"[\d.]+", raw_sec).group())
+            except (AttributeError, ValueError):
+                pass
+        elif is_video:
+            dur_match = re.search(r"\b(?:exactly\s+)?(\d+(?:\.\d+)?)\s*seconds\b", block, re.IGNORECASE)
+            if dur_match:
+                image["clip_seconds"] = float(dur_match.group(1))
 
-            if _asp_m:
-                image["clip_aspect"] = _asp_m.group(1).strip()
-            else:
-                # Fallback: extract aspect ratio from block body (e.g. "9:16" or "16:9")
-                asp_match = re.search(r"\b(16:9|9:16)\b", block)
-                if asp_match:
-                    image["clip_aspect"] = asp_match.group(1)
+        if _asp_m:
+            image["clip_aspect"] = _asp_m.group(1).strip()
+        elif is_video:
+            asp_match = re.search(r"\b(16:9|9:16)\b", block)
+            if asp_match:
+                image["clip_aspect"] = asp_match.group(1)
 
-            if _mod_m:
-                image["clip_model"]  = _mod_m.group(1).strip()
-            if _cnt_m:
-                image["clip_count"]  = _cnt_m.group(1).strip()
+        if _mod_m:
+            image["clip_model"]  = _mod_m.group(1).strip()
+        if _cnt_m:
+            image["clip_count"]  = _cnt_m.group(1).strip()
 
         # 4. Parse or auto-calculate TIMESTAMP
-        ts = re.search(r"TIMESTAMP:\s*(.+)", block)
+        ts = (
+            re.search(r"TIMESTAMP:\s*(.+)", block, re.IGNORECASE) or
+            re.search(r"TIME:\s*(\d+:\d{2}(?:\.\d+)?)(?:-\d+:\d{2}(?:\.\d+)?)?", block, re.IGNORECASE)
+        )
         if ts:
             image["timestamp"] = ts.group(1).strip()
         else:
-            # Auto-calculate timestamp based on accumulated seconds
             m = int(accumulated_seconds) // 60
             s = int(accumulated_seconds) % 60
             image["timestamp"] = f"{m}:{s:02d}"
 
-        # Accumulate seconds for the next timestamp calculation
-        clip_dur = 4.0  # default fallback duration
-        if kind == "VIDEO":
-            if "clip_seconds" in image:
-                clip_dur = image["clip_seconds"]
-            elif metadata.get("flow_video_duration"):
-                # try parsing global override
-                try:
-                    clip_dur = float(re.match(r"[\d.]+", metadata["flow_video_duration"]).group())
-                except Exception:
-                    pass
+        # Accumulate seconds for next timestamp calculation
+        clip_dur = image.get("clip_seconds", 4.0)
         accumulated_seconds += clip_dur
 
         # 5. Parse or extract PROMPT
-        prompt = re.search(r"(?:IMAGE|VIDEO)_PROMPT:\s*(.+)", block, re.DOTALL)
+        prompt = re.search(r"(?:IMAGE_PROMPT|VIDEO_PROMPT|PROMPT):\s*(.+)", block, re.DOTALL | re.IGNORECASE)
         if prompt:
             raw = prompt.group(1).strip()
             end_idx = raw.find("\n[")
@@ -436,13 +938,11 @@ def parse_input_file(filepath):
                 raw = raw[:end_idx].strip()
             image["prompt"] = raw
         else:
-            # Extract entire block as prompt, filtering out lines with metadata overrides
             lines = []
             for line in block.splitlines():
                 line_strip = line.strip()
-                # filter out metadata tags
                 if re.match(
-                    r"^(?:PROMPT|CLIP)_NUMBER|TIMESTAMP|SCRIPT|(?:IMAGE|VIDEO)_PROMPT|CLIP_SECONDS|CLIP_ASPECT|CLIP_MODEL|CLIP_COUNT:",
+                    r"^(?:PROMPT|CLIP|BEAT)_NUMBER|TIMESTAMP|TIME|DURATION|TYPE|SCRIPT|(?:IMAGE|VIDEO|BEAT)_PROMPT|CLIP_SECONDS|CLIP_ASPECT|CLIP_MODEL|CLIP_COUNT:|#\d+",
                     line_strip, re.IGNORECASE
                 ):
                     continue
@@ -455,6 +955,7 @@ def parse_input_file(filepath):
             continue
         seen_ids.add(image["id"])
         images.append(image)
+
 
     # 6. Dynamic Chapter synthesis if we have multiple media blocks with scripts
     media_scripts = [img["script"] for img in images if img.get("script")]
@@ -471,5 +972,26 @@ def parse_input_file(filepath):
                     "text":   img["script"],
                     "id":     f"{str(idx).zfill(2)}_{ch_name}",
                 })
+
+    # If Fallback 5 ran and produced beats, use those as the images list
+    # (only when the standard tag-block extraction found nothing).
+    if _has_beat_fmt and not images:
+        images = _beat_images
+
+    # ── Master Blocks Prompt Enrichment ────────────────────────────────────────
+    # Embed master style block (word-for-word in every prompt) and master character
+    # block(s) into every prompt that features that character, unless already present.
+    if master_style or master_character_blocks:
+        for img in images:
+            img["prompt"] = enrich_prompt(
+                prompt=img.get("prompt", ""),
+                script=img.get("script", ""),
+                dialogue=img.get("dialogue", ""),
+                master_style=master_style,
+                character_blocks=master_character_blocks,
+                speaker=img.get("speaker", ""),
+            )
+            img["master_style"] = master_style
+            img["master_character_blocks"] = master_character_blocks
 
     return chapters, images, metadata

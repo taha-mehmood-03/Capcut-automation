@@ -9,14 +9,49 @@ Modes:
   "voice"  -> voice only.
   "images" -> image generation only, single browser instance.
   "capcut" -> transcribe_node only (skip voice + images, just rebuild CapCut).
+
+Smart-skip: regardless of mode, if BOTH voice WAVs and all image/clip
+files are already on disk (e.g. after a checkpoint clear + restore or a
+manual restart with all assets present), decide_first_phase routes directly
+to transcribe_node — avoiding the voice+image fan-out and the join-gate
+complexity that caused wrong-step resumes.
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 from agents.state import AgentState
 
 
 # ── Node ─────────────────────────────────────────────────────────────────────
+
+def _voice_done_on_disk(state: AgentState) -> bool:
+    """True when every chapter already has a non-empty WAV on disk."""
+    voice_dir = Path(state.get("voice_dir", ""))
+    chapters  = state.get("chapters") or []
+    if not chapters or not voice_dir.exists():
+        return False
+    wavs = list(voice_dir.glob("*.wav"))
+    if not wavs:
+        return False
+    # At least as many WAVs as chapters, all non-empty
+    non_empty = [w for w in wavs if w.stat().st_size > 0]
+    return len(non_empty) >= len(chapters)
+
+
+def _images_done_on_disk(state: AgentState) -> bool:
+    """True when every image/clip in state already has a non-empty file on disk."""
+    from core import flow as _flow
+    images    = state.get("images") or []
+    image_dir = Path(state.get("image_dir", ""))
+    if not images or not image_dir.exists():
+        return False
+    return all(
+        (t := _flow.target_path(img, image_dir)).exists() and t.stat().st_size > 0
+        for img in images
+    )
+
 
 def route_node(state: AgentState) -> dict:
     # Reset the two branch-result keys at the START of every run. The
@@ -30,7 +65,33 @@ def route_node(state: AgentState) -> dict:
     # colliding on current_phase. Clearing them here makes the gate reflect
     # only this run's progress. (voice_node/image_verify_node recompute these
     # from disk every run, so nothing is lost.)
-    return {"current_phase": "route", "voice_results": None, "image_results": None}
+    #
+    # Smart-skip: pre-populate results NOW when both voice and images are
+    # already fully present on disk, so decide_first_phase can route directly
+    # to transcribe_node without going through the fan-out + join-gate logic
+    # that causes wrong-step resumes after a checkpoint clear.
+    mode = (state.get("settings") or {}).get("mode", "both")
+    updates: dict = {"current_phase": "route", "voice_results": None, "image_results": None}
+
+    if mode != "capcut":
+        v_done = _voice_done_on_disk(state)
+        i_done = _images_done_on_disk(state)
+
+        needs_voice  = mode in ("both", "voice")
+        needs_images = mode in ("both", "images")
+
+        # Pre-fill terminal results for any branch that is already done so the
+        # join-gate sees it as finished from the very start of this run.
+        if needs_voice and v_done:
+            chapters = state.get("chapters") or []
+            updates["voice_results"]  = {"ok": len(chapters), "failed": []}
+            updates["voice_retry_count"] = 0
+        if needs_images and i_done:
+            images = state.get("images") or []
+            updates["image_results"] = {"ok": len(images), "failed": []}
+            updates["image_retry_count"] = 0
+
+    return updates
 
 
 def noop_node(state: AgentState) -> dict:
@@ -50,16 +111,42 @@ ALL_ROUTE_TARGETS = ["voice_node", "transcribe_node", "image_node"]
 # ── Conditional edge function ─────────────────────────────────────────────────
 
 def decide_first_phase(state: AgentState) -> list[str]:
-    """Return the concrete node name(s) to fan out to after routing."""
+    """Return the concrete node name(s) to fan out to after routing.
+
+    Smart-skip: if both voice WAVs and all images/clips are already fully
+    present on disk we jump directly to transcribe_node, bypassing the
+    voice+image fan-out and the join-gate logic entirely.  This is the key
+    fix for the wrong-step resume bug: after a checkpoint clear (triggered
+    when artifacts were temporarily missing), re-launching the agent no
+    longer re-enters the image retry loop — it correctly picks up at
+    transcribe → align → capcut_plan → approval → capcut_build.
+    """
     mode = (state.get("settings") or {}).get("mode", "both")
+    if mode == "capcut":
+        return ["transcribe_node"]
+
+    needs_voice  = mode in ("both", "voice")
+    needs_images = mode in ("both", "images")
+
+    v_done = _voice_done_on_disk(state)  if needs_voice  else True
+    i_done = _images_done_on_disk(state) if needs_images else True
+
+    if v_done and i_done:
+        # All pre-requisite media is already on disk — go straight to
+        # transcribe/align (or use cached transcript.json if it exists).
+        return ["transcribe_node"]
+
     if mode == "both":
-        return ["voice_node", "image_node"]
+        targets = []
+        if not v_done:
+            targets.append("voice_node")
+        if not i_done:
+            targets.append("image_node")
+        return targets
     if mode == "voice":
         return ["voice_node"]
     if mode == "images":
         return ["image_node"]
-    if mode == "capcut":
-        return ["transcribe_node"]
     return ["voice_node"]
 
 

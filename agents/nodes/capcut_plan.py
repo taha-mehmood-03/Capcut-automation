@@ -793,6 +793,22 @@ def capcut_plan_node(state: AgentState) -> dict:
     ).with_structured_output(EditPlan)
 
     corrective_note = state.get("plan_retry_note", "")
+    plan_path = episode_root / "edit_plan.json"
+    if plan_path.exists() and not corrective_note:
+        try:
+            with plan_path.open("r", encoding="utf-8") as f:
+                cached_plan = json.load(f)
+            cached_violations = validate_edit_plan(cached_plan, images, chapters)
+            if not cached_violations:
+                logger.info(f"capcut_plan_node: using existing valid {plan_path.name} from disk — skipping LLM generation")
+                return {
+                    "edit_plan":       cached_plan,
+                    "plan_violations": [],
+                    "current_phase":   "plan",
+                }
+        except Exception as read_exc:
+            logger.warn(f"capcut_plan_node: could not load existing plan: {read_exc}")
+
     if corrective_note:
         logger.info("capcut_plan_node: retrying with corrective note from previous validation failure.")
     prompt = _build_prompt(brief, genre_block, corrective_note, media_mode=media_mode)

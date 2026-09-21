@@ -3,7 +3,7 @@ CHANNEL: Scales & Tails
 EPISODE: 12
 FORMAT: video
 
-VOICE: Enceladus
+VOICE: Zephyr
 VOICE_STYLE: cinematic whisper
 
 ==========================================================

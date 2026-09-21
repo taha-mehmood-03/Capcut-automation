@@ -37,8 +37,12 @@ _PROTO_PATH = Path(__file__).resolve().parent.parent / "templates" / "capcut" / 
 
 # 001_0-00-0-07.png  ->  number, startMin, startSec, endMin, endSec, ext
 # (.mp4 = an 8s Flow-generated video clip; trimmed to its narration slot, muted)
-# Supports both 2-dash (start only) and 4-dash (start-end) filename formats.
-_IMG_RE = re.compile(r"^(\d+)_(\d+)-(\d+)(?:-(\d+)-(\d+))?\.(png|jpe?g|mp4)$", re.IGNORECASE)
+# Supports both 2-dash (start only) and 4-dash (start-end) filename formats,
+# as well as timestamps with decimal seconds (e.g. 10_0-52.00.png, 1_0-00.00-0-06.00.mp4).
+_IMG_RE = re.compile(
+    r"^(\d+)_(\d+)[:-](\d+(?:\.\d+)?)(?:-(\d+)[:-](\d+(?:\.\d+)?))?\.(png|jpe?g|mp4)$",
+    re.IGNORECASE,
+)
 
 # CapCut shows imported stills with this default media duration in its panel.
 _PHOTO_MEDIA_DUR = 5_000_000
@@ -179,18 +183,22 @@ def _parse_images(image_dir, video_fallback_us=4_000_000):
             continue
         g = m.groups()
         num = int(g[0])
-        s_min, s_sec = int(g[1]), int(g[2])
-        start = (s_min * 60 + s_sec) * 1_000_000
+        s_min, s_sec = int(g[1]), float(g[2])
+        start = int(round((s_min * 60 + s_sec) * 1_000_000))
         
         if g[3] is not None and g[4] is not None:
-            e_min, e_sec = int(g[3]), int(g[4])
-            end = (e_min * 60 + e_sec) * 1_000_000
+            e_min, e_sec = int(g[3]), float(g[4])
+            end = int(round((e_min * 60 + e_sec) * 1_000_000))
         else:
             end = None
             
         mt = p.stat().st_mtime
-        if num in best and mt <= best[num][0]:
-            continue
+        if num in best:
+            prev_mt, prev_p, prev_s, prev_e = best[num]
+            if mt < prev_mt:
+                continue
+            if mt == prev_mt and prev_e is not None and end is None:
+                continue
         best[num] = (mt, p, start, end)
 
     # Sort items by start time first to calculate missing end times
@@ -584,18 +592,114 @@ def _build_video(proto, images, scale, materials, config, timings=None, audio_to
         seg["extra_material_refs"] = refs
         seg["target_timerange"] = {"start": start, "duration": duration}
         if is_video:
-            # Real footage, muted (narration/SFX/BGM carry the sound). The clip's
-            # on-screen time is however long its own script takes to narrate
-            # (computed by align.py). If that's shorter than the source, trim it
-            # (play the first `duration` at 1x). If longer, play the WHOLE clip
-            # slowed down to fill the slot (source < target ⇒ slow motion, same
-            # ratio-based mechanism as the LLM clip-speed control on images) —
-            # never freeze-frame and never hard-cut the timeline to the source's
-            # native length.
+            # Real footage, muted (narration/SFX/BGM carry the sound).
+            #
+            # Clip LONGER than narration slot → trim (play first `duration` µs at 1x).
+            #
+            # Clip SHORTER than narration slot → mirror-fill (palindrome loop):
+            #   Forward (src µs) + Reversed mirror (remaining µs) + Forward + …
+            #   e.g. voice=10s, clip=6s  → 6s fwd + 4s rev
+            #        voice=15s, clip=6s  → 6s fwd + 6s rev + 3s fwd
+            #   Avoids freeze-frames and slow-motion artefacts while keeping
+            #   footage feeling natural (reverse reads as intentional, not glitchy).
             seg["volume"] = 0.0
-            source_duration = min(duration, im["src_dur_us"])
-            seg["source_timerange"] = {"start": 0, "duration": source_duration}
+            src = im["src_dur_us"]
+
+            if duration <= src:
+                # Clip is long enough — plain trim, one segment
+                seg["source_timerange"] = {"start": 0, "duration": duration}
+                seg["target_timerange"] = {"start": start, "duration": duration}
+                seg["reverse"] = False
+                seg.setdefault("clip", {})["scale"] = {"x": 1.0, "y": 1.0}
+                seg["common_keyframes"] = []
+                seg["keyframe_refs"] = []
+                seg["enable_hsl"] = False
+                # HSL grade on the forward trim seg
+                grade = _color_grade_from_plan(im["number"], edit_plan)
+                if grade:
+                    hue, sat, lit = grade
+                    for companion_id in refs:
+                        for hsl_mat in materials.get("hsl", []):
+                            if hsl_mat.get("id") == companion_id:
+                                hsl_mat["hue"] = hue
+                                hsl_mat["saturation"] = sat
+                                hsl_mat["lightness"] = lit
+                    seg["enable_hsl"] = True
+                video_eff = _video_effect_from_plan(im["number"], edit_plan)
+                if video_eff:
+                    eff_category, eff_name = video_eff
+                    eff_id, _ = _clone_named_resource(eff_category, eff_name, materials)
+                    if eff_id:
+                        refs.append(eff_id)
+                        if eff_category == "color_curves":
+                            seg["enable_color_curves"] = True
+                        elif eff_category == "filters":
+                            seg["enable_adjust"] = True
+                        else:
+                            seg["enable_lut"] = True
+                segments.append(seg)
+            else:
+                # Mirror-fill: forward + reversed chunks until slot is covered
+                remaining     = duration
+                cursor        = start
+                going_forward = True
+                first_chunk   = True
+                while remaining > 0:
+                    chunk = min(remaining, src)
+                    if first_chunk:
+                        chunk_seg = seg   # re-use the already-constructed segment
+                    else:
+                        chunk_seg = copy.deepcopy(proto["photo_segment"])
+                        chunk_seg["id"]                  = _uid()
+                        chunk_seg["material_id"]         = pm["id"]
+                        chunk_seg["extra_material_refs"] = []
+                        chunk_seg["volume"]              = 0.0
+                        chunk_seg["enable_hsl"]          = False
+
+                    chunk_seg["target_timerange"] = {"start": cursor, "duration": chunk}
+                    chunk_seg["source_timerange"] = {"start": 0,      "duration": chunk}
+                    chunk_seg["reverse"]           = not going_forward
+                    chunk_seg.setdefault("clip", {})["scale"] = {"x": 1.0, "y": 1.0}
+                    chunk_seg["common_keyframes"] = []
+                    chunk_seg["keyframe_refs"]    = []
+
+                    if first_chunk:
+                        # Apply HSL grade and video effects only to the first segment
+                        grade = _color_grade_from_plan(im["number"], edit_plan)
+                        if grade:
+                            hue, sat, lit = grade
+                            for companion_id in refs:
+                                for hsl_mat in materials.get("hsl", []):
+                                    if hsl_mat.get("id") == companion_id:
+                                        hsl_mat["hue"] = hue
+                                        hsl_mat["saturation"] = sat
+                                        hsl_mat["lightness"] = lit
+                            chunk_seg["enable_hsl"] = True
+                        video_eff = _video_effect_from_plan(im["number"], edit_plan)
+                        if video_eff:
+                            eff_category, eff_name = video_eff
+                            eff_id, _ = _clone_named_resource(eff_category, eff_name, materials)
+                            if eff_id:
+                                refs.append(eff_id)
+                                if eff_category == "color_curves":
+                                    chunk_seg["enable_color_curves"] = True
+                                elif eff_category == "filters":
+                                    chunk_seg["enable_adjust"] = True
+                                else:
+                                    chunk_seg["enable_lut"] = True
+
+                    segments.append(chunk_seg)
+                    cursor        += chunk
+                    remaining     -= chunk
+                    going_forward  = not going_forward
+                    first_chunk    = False
+
+            # Skip the old code path below (already handled above)
+            continue_to_effects = False
         else:
+            continue_to_effects = True
+
+        if continue_to_effects:
             # Apply LLM-chosen playback speed: source_dur = target_dur * speed
             # speed < 1.0 → slow-mo (fewer source frames stretched over more time)
             # speed > 1.0 → fast-forward (more source frames compressed)
@@ -603,56 +707,47 @@ def _build_video(proto, images, scale, materials, config, timings=None, audio_to
             source_duration = max(1, int(round(duration * speed)))
             seg["source_timerange"] = {"start": 0, "duration": source_duration}
 
-        # ── Ken Burns + rotation drift + pan (stills only — video plays as-is) ──
-        motion_n = getattr(config, "CAPCUT_MOTION_KEYFRAMES", _MOTION_KEYFRAMES)
-        if is_video:
-            seg.setdefault("clip", {})["scale"] = {"x": 1.0, "y": 1.0}
-            kfs = []
-        else:
+            # -- Ken Burns + rotation drift + pan (stills only) --
+            motion_n = getattr(config, "CAPCUT_MOTION_KEYFRAMES", _MOTION_KEYFRAMES)
             z_start, z_end, rot, px, py = _zoom_params_from_plan(im["number"], edit_plan, config)
             seg.setdefault("clip", {})["scale"] = {"x": z_end, "y": z_end}
             kfs = _motion_keyframes(duration, z_start, z_end, rot, px, py, n=motion_n)
 
-        # ── Alpha fade-in / fade-out ──────────────────────────────────────────
-        fi, fo = _clip_motion_from_plan(im["number"], edit_plan)
-        alpha_kf = _alpha_keyframes(duration, fi, fo)
-        if alpha_kf:
-            kfs.append(alpha_kf)
-        seg["common_keyframes"] = kfs
-        seg["keyframe_refs"] = []
+            # -- Alpha fade-in / fade-out --
+            fi, fo = _clip_motion_from_plan(im["number"], edit_plan)
+            alpha_kf = _alpha_keyframes(duration, fi, fo)
+            if alpha_kf:
+                kfs.append(alpha_kf)
+            seg["common_keyframes"] = kfs
+            seg["keyframe_refs"] = []
 
-        # ── Per-image HSL color grade ─────────────────────────────────────────
-        grade = _color_grade_from_plan(im["number"], edit_plan)
-        if grade:
-            hue, sat, lit = grade
-            for ref_mat in materials.get("hsl", []):
-                # find the companion hsl material for this segment (the last added)
-                pass  # applied via companion clone below
-            # patch the hsl companion that was just cloned for this segment
-            for companion_id in refs:
-                for hsl_mat in materials.get("hsl", []):
-                    if hsl_mat.get("id") == companion_id:
-                        hsl_mat["hue"] = hue
-                        hsl_mat["saturation"] = sat
-                        hsl_mat["lightness"] = lit
+            # -- Per-image HSL color grade --
+            grade = _color_grade_from_plan(im["number"], edit_plan)
+            if grade:
+                hue, sat, lit = grade
+                for companion_id in refs:
+                    for hsl_mat in materials.get("hsl", []):
+                        if hsl_mat.get("id") == companion_id:
+                            hsl_mat["hue"] = hue
+                            hsl_mat["saturation"] = sat
+                            hsl_mat["lightness"] = lit
+            seg["enable_hsl"] = bool(grade)
 
-        seg["enable_hsl"] = bool(grade)
+            # -- Per-image named video effect / filter / color curve --
+            video_eff = _video_effect_from_plan(im["number"], edit_plan)
+            if video_eff:
+                eff_category, eff_name = video_eff
+                eff_id, _ = _clone_named_resource(eff_category, eff_name, materials)
+                if eff_id:
+                    refs.append(eff_id)
+                    if eff_category == "color_curves":
+                        seg["enable_color_curves"] = True
+                    elif eff_category == "filters":
+                        seg["enable_adjust"] = True
+                    else:
+                        seg["enable_lut"] = True
 
-        # ── Per-image named video effect / filter / color curve (optional) ────
-        video_eff = _video_effect_from_plan(im["number"], edit_plan)
-        if video_eff:
-            eff_category, eff_name = video_eff
-            eff_id, _ = _clone_named_resource(eff_category, eff_name, materials)
-            if eff_id:
-                refs.append(eff_id)
-                if eff_category == "color_curves":
-                    seg["enable_color_curves"] = True
-                elif eff_category == "filters":
-                    seg["enable_adjust"] = True
-                else:
-                    seg["enable_lut"] = True
-
-        segments.append(seg)
+            segments.append(seg)
 
     # Clamp the track to cover the whole narration: first image from 0, last image
     # to the audio end (rebuild their zoom keyframes for the new durations).
@@ -1079,8 +1174,12 @@ def _build_sfx(proto, video_segs, materials, config, edit_plan=None, images=None
         _, sfx_enabled, vol, sfx_type, sfx_dur_us, _ = _transition_params_from_plan(after_num, edit_plan, config)
         if not sfx_enabled or sfx_type == "silence":
             continue
-        start = v["target_timerange"]["start"]
+        cut_point = v["target_timerange"]["start"]
         dur = sfx_dur_us  # per-transition duration from edit plan
+        peak_frac = float(getattr(config, "CAPCUT_SFX_PEAK_FRACTION", 0.5))
+        peak_frac = max(0.0, min(1.0, peak_frac))
+        prev_start = video_segs[idx - 1]["target_timerange"]["start"]
+        start = max(prev_start, cut_point - int(round(dur * peak_frac)))
 
         # Prefer a real captured CapCut SFX from the resource registry (category
         # name == sfx_type, e.g. a whoosh/impact captured from a premium CapCut
@@ -1303,22 +1402,23 @@ def build_project(
     # overlapping-vocabulary scripts (see _refine_video_timings). Start order
     # and every other item's duration are untouched; only videos' durations
     # change, with the difference absorbed by shifting every later item's start.
-    script_by_number = {}
-    for p in parsed_imgs_local:
-        try:
-            script_by_number[int(p.get("number"))] = p.get("script", "")
-        except (TypeError, ValueError):
-            continue
-    flagged_numbers = set()
-    for n in flagged:
-        try:
-            flagged_numbers.add(int(n))
-        except (TypeError, ValueError):
-            continue
-    timings = _refine_video_timings(images, script_by_number, timings, audio_total, flagged_numbers)
+    if not image_timings:
+        script_by_number = {}
+        for p in parsed_imgs_local:
+            try:
+                script_by_number[int(p.get("number"))] = p.get("script", "")
+            except (TypeError, ValueError):
+                continue
+        flagged_numbers = set()
+        for n in flagged:
+            try:
+                flagged_numbers.add(int(n))
+            except (TypeError, ValueError):
+                continue
+        timings = _refine_video_timings(images, script_by_number, timings, audio_total, flagged_numbers)
 
     n_anchored = sum(1 for im in images if im["number"] in timings)
-    src = ("speech (whisper)" if caption_chunks and n_anchored
+    src = ("speech (whisper)" if (caption_chunks or image_timings) and n_anchored
            else "proportional" if n_anchored else f"filename grid (stretch {scale:.3f})")
     logger.info(
         f"CapCut: {len(images)} images, {len(wavs)} voice clips, "
