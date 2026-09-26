@@ -118,75 +118,144 @@ def launch(config, logger):
         raise
 
 
-def configure_voice(page, config, logger):
-    """Configure voice to Zephyr, Style=Whisper, Pace=Natural, Accent=Neutral."""
-    voice_name = getattr(config, "VOICE_NAME", "Zephyr") or "Zephyr"
+def configure_voice(page, config, logger, voice_profile: str | None = None):
+    """Configure voice to Enceladus, Style=Whisper, Pace=Normal (Natural), Accent=Normal (Neutral),
+    and paste the Urdu cinematic storyteller audio profile prompt."""
+    voice_name = getattr(config, "VOICE_NAME", "Enceladus") or "Enceladus"
     voice_style = getattr(config, "VOICE_STYLE", "Whisper") or "Whisper"
-    voice_pace = getattr(config, "VOICE_PACE", "Natural") or "Natural"
-    voice_accent = getattr(config, "VOICE_ACCENT", "Neutral") or "Neutral"
+    voice_pace = getattr(config, "VOICE_PACE", "Normal") or "Normal"
+    voice_accent = getattr(config, "VOICE_ACCENT", "Normal") or "Normal"
+    profile_text = (voice_profile or getattr(config, "VOICE_PROFILE_PROMPT", "")).strip()
 
-    active_card = page.locator(".active-voice-card").first
-    if active_card.is_visible(timeout=1000):
-        txt = active_card.inner_text().lower()
-        if voice_name.lower() in txt:
-            logger.info(f"AI Studio voice already set to {voice_name}")
-            return True
+    target_pace = "Natural" if voice_pace.lower() in ("normal", "natural", "regular", "default") else voice_pace
+    target_accent = "Neutral" if voice_accent.lower() in ("normal", "neutral", "regular", "default") else voice_accent
+    target_style = voice_style.capitalize() if voice_style else "Whisper"
 
-    logger.info(f"Configuring AI Studio voice: {voice_name} (Style={voice_style}, Pace={voice_pace}, Accent={voice_accent})")
-    trigger = page.locator(".active-voice-card, button:has-text('Open voice settings'), .active-voice-card-trigger").first
-    if trigger.is_visible(timeout=3000):
-        trigger.click()
-        time.sleep(1.5)
+    logger.info(f"Configuring AI Studio voice: {voice_name} (Style={target_style}, Pace={target_pace}, Accent={target_accent})")
 
-        search_input = page.locator("input[aria-label='Search voices'], input.has-icon").first
-        if search_input.is_visible(timeout=2000):
-            search_input.click()
-            search_input.fill(voice_name)
-            time.sleep(0.8)
+    # 1. Open Speaker Settings panel if not open
+    ap_box = page.locator("textarea[placeholder*='voice persona' i], [aria-label*='Audio profile' i]").first
+    if not ap_box.is_visible(timeout=1500):
+        triggers = [
+            page.locator("text='Speaker settings'").locator("xpath=..").locator("div, button").first,
+            page.locator("button:has-text('Speaker 1')").first,
+            page.locator("button:has-text('Open voice settings')").first,
+            page.locator(".active-voice-card, .active-voice-card-trigger").first,
+            page.locator("button[aria-label*='Speaker' i]").first,
+        ]
+        for tr in triggers:
+            try:
+                if tr.is_visible(timeout=1000):
+                    tr.click()
+                    time.sleep(1.5)
+                    break
+            except Exception:
+                continue
 
-        v_btn = page.locator(f"button[aria-label='{voice_name}'], button:has-text('{voice_name}')").first
-        if v_btn.is_visible(timeout=3000):
-            v_btn.click()
-            time.sleep(0.5)
+    # 2. Paste Audio Profile
+    if profile_text:
+        try:
+            ap_box = page.locator("textarea[placeholder*='voice persona' i], [aria-label*='Audio profile' i]").first
+            if ap_box.is_visible(timeout=3000):
+                current_val = ap_box.input_value()
+                if current_val.strip() != profile_text.strip():
+                    ap_box.click()
+                    ap_box.fill(profile_text)
+                    logger.info("Audio Profile pasted into Speaker settings.")
+                else:
+                    logger.info("Audio Profile already configured.")
+        except Exception as exc:
+            logger.warn(f"Could not fill Audio Profile: {exc}")
 
-        if voice_style:
-            style_btn = page.locator("button[aria-label='Style']").first
-            if style_btn.is_visible(timeout=2000):
-                style_btn.click()
-                time.sleep(0.5)
-                opt = page.locator(f"[role='menuitem']:has-text('{voice_style}'), .mat-mdc-menu-item:has-text('{voice_style}')").first
-                if opt.is_visible(timeout=2000):
-                    opt.click()
-                time.sleep(0.5)
+    # 3. Select Style
+    if target_style:
+        try:
+            style_btn = page.locator("button:has-text('Style'), [aria-label*='Style' i]").first
+            btn_txt = style_btn.inner_text().lower() if style_btn.is_visible(timeout=1500) else ""
+            if target_style.lower() not in btn_txt:
+                if style_btn.is_visible(timeout=2000):
+                    style_btn.click()
+                    time.sleep(0.8)
+                    opt = page.locator(f"[role='menuitem']:has-text('{target_style}'), .mat-mdc-menu-item:has-text('{target_style}')").first
+                    if opt.is_visible(timeout=2000):
+                        opt.click()
+                        logger.info(f"Style set to {target_style}")
+                    else:
+                        page.keyboard.press("Escape")
+                    time.sleep(0.8)
+        except Exception as exc:
+            logger.warn(f"Could not set Style: {exc}")
 
-        if voice_pace:
-            pace_btn = page.locator("button[aria-label='Pace']").first
-            if pace_btn.is_visible(timeout=2000):
-                pace_btn.click()
-                time.sleep(0.5)
-                opt = page.locator(f"[role='menuitem']:has-text('{voice_pace}'), .mat-mdc-menu-item:has-text('{voice_pace}')").first
-                if opt.is_visible(timeout=2000):
-                    opt.click()
-                time.sleep(0.5)
+    # 4. Select Pace
+    if target_pace:
+        try:
+            pace_btn = page.locator("button:has-text('Pace'), [aria-label*='Pace' i]").first
+            btn_txt = pace_btn.inner_text().lower() if pace_btn.is_visible(timeout=1500) else ""
+            if target_pace.lower() not in btn_txt:
+                if pace_btn.is_visible(timeout=2000):
+                    pace_btn.click()
+                    time.sleep(0.8)
+                    opt = page.locator(f"[role='menuitem']:has-text('{target_pace}'), .mat-mdc-menu-item:has-text('{target_pace}')").first
+                    if opt.is_visible(timeout=2000):
+                        opt.click()
+                        logger.info(f"Pace set to {target_pace}")
+                    else:
+                        page.keyboard.press("Escape")
+                    time.sleep(0.8)
+        except Exception as exc:
+            logger.warn(f"Could not set Pace: {exc}")
 
-        if voice_accent:
-            accent_btn = page.locator("button[aria-label='Accent'], button[aria-label*='Language' i]").first
-            if accent_btn.is_visible(timeout=2000):
-                accent_btn.click()
-                time.sleep(0.5)
-                opt = page.locator(f"[role='menuitem']:has-text('{voice_accent}'), .mat-mdc-menu-item:has-text('{voice_accent}')").first
-                if opt.is_visible(timeout=2000):
-                    opt.click()
-                time.sleep(0.5)
+    # 5. Select Accent
+    if target_accent:
+        try:
+            accent_btn = page.locator("button:has-text('Accent'), [aria-label*='Accent' i]").first
+            btn_txt = accent_btn.inner_text().lower() if accent_btn.is_visible(timeout=1500) else ""
+            if target_accent.lower() not in btn_txt:
+                if accent_btn.is_visible(timeout=2000):
+                    accent_btn.click()
+                    time.sleep(0.8)
+                    opt = page.locator(f"[role='menuitem']:has-text('{target_accent}'), .mat-mdc-menu-item:has-text('{target_accent}')").first
+                    if opt.is_visible(timeout=2000):
+                        opt.click()
+                        logger.info(f"Accent set to {target_accent}")
+                    else:
+                        page.keyboard.press("Escape")
+                    time.sleep(0.8)
+        except Exception as exc:
+            logger.warn(f"Could not set Accent: {exc}")
 
-        close_btn = page.locator("button[aria-label='Close panel']").first
-        if close_btn.is_visible(timeout=2000):
+    # 6. Select Voice
+    try:
+        current_badge = page.locator(f"button[aria-label*='{voice_name}' i]:has-text('Current'), button:has-text('{voice_name}'):has-text('Current')").first
+        if not current_badge.is_visible(timeout=1000):
+            search_input = page.locator("input[placeholder*='Search voices' i], input[aria-label*='Search voices' i], input.has-icon").first
+            if search_input.is_visible(timeout=2000):
+                search_input.click()
+                search_input.fill(voice_name)
+                time.sleep(0.8)
+            v_btn = page.locator(f"button[aria-label*='{voice_name}' i], button:has-text('{voice_name}')").first
+            if v_btn.is_visible(timeout=3000):
+                v_btn.click()
+                logger.info(f"Voice set to {voice_name}")
+                time.sleep(0.8)
+    except Exception as exc:
+        logger.warn(f"Could not select voice {voice_name}: {exc}")
+
+    # 7. Close Speaker settings panel so speech textarea has focus
+    try:
+        close_btn = page.locator("button[aria-label='Close run settings panel'], button[aria-label*='Close' i], button:has-text('close')").first
+        if close_btn.is_visible(timeout=1500):
             close_btn.click()
             time.sleep(0.5)
+        else:
+            page.keyboard.press("Escape")
+    except Exception:
+        pass
+
     return True
 
 
-def ensure_ready(page, config, logger):
+def ensure_ready(page, config, logger, voice_profile: str | None = None):
     """Navigate to the AI Studio speech page, mount the editor, configure voice,
     and wait for the speech text box."""
     if page is None or page.is_closed():
@@ -204,17 +273,39 @@ def ensure_ready(page, config, logger):
     while time.time() < deadline:
         if page.is_closed():
             raise Exception("Browser/page was closed while waiting for AI Studio")
-        # Mount editor if in zero state
-        zero_btn = page.locator("button.text-input-container, [data-testid='tts-zero-state'] button").first
-        if zero_btn.is_visible(timeout=1000):
-            zero_btn.click()
-            time.sleep(2)
-            continue
+
+        # 1. If text box is already visible, editor is mounted
         box = _find(page, _TEXTAREA_SELECTORS, timeout=2000)
         if box:
             logger.success("AI Studio is ready — text box found")
-            configure_voice(page, config, logger)
+            configure_voice(page, config, logger, voice_profile=voice_profile)
             return True
+
+        # 2. Otherwise mount editor from zero-state card / button
+        zero_selectors = [
+            "mat-card.create-dialog-card",
+            "mat-card:has-text('Create new dialog')",
+            ".create-dialog-card",
+            ".action-card:has-text('Create new dialog')",
+            "[class*='create-dialog']",
+            ".text-input-container",
+            "button.text-input-container",
+            "[data-testid='tts-zero-state'] button",
+        ]
+        mounted = False
+        for sel in zero_selectors:
+            try:
+                cand = page.locator(sel).first
+                if cand.is_visible(timeout=500):
+                    cand.click(timeout=3000)
+                    time.sleep(2)
+                    mounted = True
+                    break
+            except Exception:
+                continue
+        if mounted:
+            continue
+
         logger.info("Not ready yet — waiting for speech editor...")
         time.sleep(3)
     raise Exception("AI Studio text box never appeared — make sure you are logged in")
@@ -239,7 +330,7 @@ def _move_mouse_naturally(page, target_box):
         pass
 
 
-def submit_one(page, chapter_text, config, logger):
+def submit_one(page, chapter_text, config, logger, voice_profile: str | None = None):
     """Fill the speech textarea with one chapter's text, then prompt the user
     to click Run manually.
 
@@ -251,6 +342,9 @@ def submit_one(page, chapter_text, config, logger):
     then waits for the audio to appear so it can download it automatically.
     The user only needs to click Run (or press Ctrl+Enter) once.
     """
+    # Ensure voice and audio profile settings are applied before submitting text
+    configure_voice(page, config, logger, voice_profile=voice_profile)
+
     box = page.locator("textarea[aria-label='Speech block text']").first
     if box.count() == 0 or not box.is_visible(timeout=3000):
         box = _find(page, _TEXTAREA_SELECTORS, timeout=15000)
@@ -782,7 +876,10 @@ def is_rate_limit_error(exc: Exception) -> bool:
 _RETRY_BACKOFF = [5, 15, 30, 60, 90]  # seconds; last value repeats past the list's length
 
 
-def generate_and_download_one(page, chapter_text: str, target_stem: Path, config, logger, max_attempts: int = 3) -> Path:
+def generate_and_download_one(
+    page, chapter_text: str, target_stem: Path, config, logger, max_attempts: int = 3,
+    voice_profile: str | None = None,
+) -> Path:
     """Submit chapter_text, wait for generation, download the result —
     retrying up to max_attempts times WITHIN this browser session on
     transient failures before giving up. Two recovery styles depending on
@@ -804,7 +901,7 @@ def generate_and_download_one(page, chapter_text: str, target_stem: Path, config
     for attempt in range(1, max_attempts + 1):
         try:
             if need_full_submit:
-                submit_one(page, chapter_text, config, logger)
+                submit_one(page, chapter_text, config, logger, voice_profile=voice_profile)
             else:
                 logger.info("Retrying — please click Run again in the Chrome window...")
                 _dismiss_http_error_banner(page)

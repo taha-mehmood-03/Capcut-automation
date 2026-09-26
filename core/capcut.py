@@ -36,7 +36,7 @@ from core.parser import parse_input_file
 _PROTO_PATH = Path(__file__).resolve().parent.parent / "templates" / "capcut" / "prototypes.json"
 
 # 001_0-00-0-07.png  ->  number, startMin, startSec, endMin, endSec, ext
-# (.mp4 = an 8s Flow-generated video clip; trimmed to its narration slot, muted)
+# (.mp4 = an 8s Flow-generated video clip; trimmed to its narration slot, audio preserved)
 # Supports both 2-dash (start only) and 4-dash (start-end) filename formats,
 # as well as timestamps with decimal seconds (e.g. 10_0-52.00.png, 1_0-00.00-0-06.00.mp4).
 _IMG_RE = re.compile(
@@ -592,7 +592,8 @@ def _build_video(proto, images, scale, materials, config, timings=None, audio_to
         seg["extra_material_refs"] = refs
         seg["target_timerange"] = {"start": start, "duration": duration}
         if is_video:
-            # Real footage, muted (narration/SFX/BGM carry the sound).
+            # Real footage — audio is preserved so the clip's own sound
+            # stays available in CapCut. Mute manually in CapCut if needed.
             #
             # Clip LONGER than narration slot → trim (play first `duration` µs at 1x).
             #
@@ -602,7 +603,6 @@ def _build_video(proto, images, scale, materials, config, timings=None, audio_to
             #        voice=15s, clip=6s  → 6s fwd + 6s rev + 3s fwd
             #   Avoids freeze-frames and slow-motion artefacts while keeping
             #   footage feeling natural (reverse reads as intentional, not glitchy).
-            seg["volume"] = 0.0
             src = im["src_dur_us"]
 
             if duration <= src:
@@ -653,7 +653,6 @@ def _build_video(proto, images, scale, materials, config, timings=None, audio_to
                         chunk_seg["id"]                  = _uid()
                         chunk_seg["material_id"]         = pm["id"]
                         chunk_seg["extra_material_refs"] = []
-                        chunk_seg["volume"]              = 0.0
                         chunk_seg["enable_hsl"]          = False
 
                     chunk_seg["target_timerange"] = {"start": cursor, "duration": chunk}
@@ -757,7 +756,7 @@ def _build_video(proto, images, scale, materials, config, timings=None, audio_to
         seg["target_timerange"] = {"start": start, "duration": duration}
         if im.get("media_type") == "video":
             # Same rule as above: trim if the slot is shorter than the source,
-            # slow-motion-extend if longer; stay muted, no zoom.
+            # slow-motion-extend if longer; audio preserved, no zoom.
             seg["source_timerange"] = {"start": 0,
                                        "duration": min(duration, im["src_dur_us"])}
             kfs = []

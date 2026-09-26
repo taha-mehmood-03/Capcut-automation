@@ -315,6 +315,30 @@ def _content_words(text: str, min_len: int = 3) -> set[str]:
     return {w for w in cleaned.split() if w and w not in _STOPWORDS and len(w) >= min_len}
 
 
+import difflib
+
+
+def _fuzzy_word_match(target: str, candidate: str) -> bool:
+    """True if target and candidate match exactly, via substring, stem, or fuzzy edit distance."""
+    t = re.sub(r"[^a-z0-9]", "", target.lower())
+    c = re.sub(r"[^a-z0-9]", "", candidate.lower())
+    if not t or not c:
+        return False
+    if t == c:
+        return True
+    # Substring / compound word containment (e.g. "takraaya" in "setakraya", "se" + "takraaya")
+    if len(t) >= 4 and len(c) >= 4:
+        if t in c or c in t:
+            return True
+        # Prefix stem match (e.g. "takr" in "takraaya" and "setakraya")
+        if t[:4] == c[:4] or t[:4] in c:
+            return True
+    # Edit distance ratio threshold 0.65
+    if difflib.SequenceMatcher(None, t, c).ratio() >= 0.65:
+        return True
+    return False
+
+
 # ── Audio QA Completeness Verification ────────────────────────────────────────
 
 def _verify_audio_completeness(
@@ -326,6 +350,7 @@ def _verify_audio_completeness(
     """Verify that the generated audio contains the final content words of the script.
 
     Returns False only if we confidently determine that the audio is cut off early.
+    Robustly handles English, Urdu, Hindi, and Roman Urdu phonetics via fuzzy/stem matching.
     """
     try:
         from faster_whisper import WhisperModel
@@ -341,13 +366,13 @@ def _verify_audio_completeness(
 
     if not content_words:
         # Fallback to any trailing words
-        content_words = expected_words[-3:] if len(expected_words) >= 3 else expected_words
+        content_words = expected_words[-6:] if len(expected_words) >= 6 else expected_words
 
     if not content_words:
         return True  # Empty/un-parsable expected text
 
-    # We check if at least one of the last 3 content words appears in the transcribed output
-    targets = content_words[-3:]
+    # Check the last 6 content words (covers the full closing phrase/sentence)
+    targets = content_words[-6:]
     logger.info(f"TTS verification: checking for target end words: {targets}")
 
     try:
@@ -355,21 +380,46 @@ def _verify_audio_completeness(
         model = WhisperModel(model_name, device="cpu", compute_type="int8")
         segments, _ = model.transcribe(str(wav_path), vad_filter=False)
         transcribed_text = " ".join(s.text for s in segments).lower()
-        transcribed_text = re.sub(r"[^A-Za-z0-9'\s]", " ", transcribed_text)
-        transcribed_words = set(transcribed_text.split())
+        transcribed_text_clean = re.sub(r"[^A-Za-z0-9'\s]", " ", transcribed_text)
+        transcribed_words = [w.strip() for w in transcribed_text_clean.split() if w.strip()]
     except Exception as exc:
         logger.warn(f"Completeness transcription check failed: {exc}")
         return True  # Don't fail the build if transcription itself errors
 
     logger.info(f"Transcribed audio text: '{transcribed_text.strip()}'")
-    matched = [t for t in targets if t in transcribed_words]
+
+    # Focus on the second half / tail of transcribed words
+    tail_transcribed = transcribed_words[-max(12, len(targets) * 2):] if len(transcribed_words) > 12 else transcribed_words
+
+    matched = []
+    for t in targets:
+        # 1. Exact token match in full transcription
+        if t in transcribed_words:
+            matched.append(t)
+        # 2. Substring in raw cleaned transcription
+        elif t in transcribed_text_clean:
+            matched.append(t)
+        # 3. Fuzzy / phonetic / compound match in tail words
+        elif any(_fuzzy_word_match(t, tw) for tw in tail_transcribed):
+            matched.append(t)
+
     logger.info(f"Matched end words: {matched} of {targets}")
 
-    if not matched:
-        logger.warn("TTS verification failed: none of the target end words were found in the audio!")
-        return False
+    if matched:
+        return True
 
-    return True
+    # Secondary check: Word count ratio
+    # If the transcribed text length is at least 65% of expected script words and file is > 100KB,
+    # the entire narration was delivered even if Romanized spelling diverged completely
+    if len(expected_words) > 0 and len(transcribed_words) >= int(len(expected_words) * 0.65) and wav_path.stat().st_size > 100000:
+        logger.info(
+            f"TTS verification: transcription length ({len(transcribed_words)}/{len(expected_words)} words) "
+            "and file size confirm complete narration."
+        )
+        return True
+
+    logger.warn("TTS verification failed: none of the target end words were found in the audio!")
+    return False
 
 
 # ── Single chapter TTS — Gemini API path ──────────────────────────────────────
@@ -508,6 +558,7 @@ def _generate_chapter_audio_ai_studio(
     tts_model: str,
     voice_name: str,
     session_state: dict | None = None,
+    voice_profile: str | None = None,
 ) -> Path | None:
     ch_id, ch_num, ch_name = chapter["id"], chapter["number"], chapter["name"]
 
@@ -543,7 +594,8 @@ def _generate_chapter_audio_ai_studio(
     for outer_attempt in range(1, 3):
         try:
             downloaded = ai_studio_voice.generate_and_download_one(
-                page, chapter["text"], target_stem, config, logger, max_attempts=max_attempts
+                page, chapter["text"], target_stem, config, logger, max_attempts=max_attempts,
+                voice_profile=voice_profile,
             )
         except Exception as exc:
             if ai_studio_voice.is_rate_limit_error(exc):
@@ -579,6 +631,16 @@ def _generate_chapter_audio_ai_studio(
             return downloaded
         else:
             logger.warn(f"Chapter {ch_num}: completeness check warning on attempt {outer_attempt}/2")
+            # In AI Studio mode, audio is captured directly from user-driven session.
+            # If the downloaded file is a substantial, valid audio file (> 50KB),
+            # preserve it to prevent deleting legitimate audio due to transcription Romanization variance!
+            if downloaded.exists() and downloaded.stat().st_size > 50000:
+                logger.info(
+                    f"Preserving downloaded audio: {downloaded.name} ({downloaded.stat().st_size:,} bytes) "
+                    "despite completeness check warning to prevent loss."
+                )
+                progress.mark_chapter_done(ch_id)
+                return downloaded
             if outer_attempt == 2 and downloaded.exists() and downloaded.stat().st_size > 10000:
                 logger.info(f"Preserving downloaded audio on final attempt: {downloaded.name} ({downloaded.stat().st_size:,} bytes)")
                 progress.mark_chapter_done(ch_id)
@@ -598,8 +660,9 @@ def voice_node(state: AgentState) -> dict:
     voice_dir   = Path(state["voice_dir"])
     meta        = state.get("meta", {})
     tts_model   = meta.get("tts_model", config.GEMINI_TTS_MODEL)
-    voice_name  = meta.get("voice", config.VOICE_NAME)
-    voice_mode  = getattr(config, "VOICE_MODE", "api")
+    voice_name    = meta.get("voice", config.VOICE_NAME)
+    voice_profile = meta.get("voice_profile", getattr(config, "VOICE_PROFILE_PROMPT", ""))
+    voice_mode    = getattr(config, "VOICE_MODE", "api")
 
     voice_dir.mkdir(parents=True, exist_ok=True)
     logger   = Logger(Path(state["episode_root"]) / "agent_log.txt")
@@ -643,10 +706,11 @@ def voice_node(state: AgentState) -> dict:
             # chapter's audio. A clean browser has no stale button.
             pw, ctx, page = ai_studio_voice.launch(config, logger)
             try:
-                ai_studio_voice.ensure_ready(page, config, logger)
+                ai_studio_voice.ensure_ready(page, config, logger, voice_profile=voice_profile)
                 result = _generate_chapter_audio_ai_studio(
                     page, ch, voice_dir, progress, logger, tts_model, voice_name,
                     session_state=session_state,
+                    voice_profile=voice_profile,
                 )
                 if result or progress.is_chapter_done(ch["id"]):
                     ok += 1

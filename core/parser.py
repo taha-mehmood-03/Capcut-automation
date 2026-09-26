@@ -2,6 +2,11 @@ import hashlib
 import re
 from pathlib import Path
 
+try:
+    import config
+except ImportError:
+    config = None
+
 
 def parse_master_blocks(text: str) -> tuple[str, dict]:
     """Extract master style block and master character blocks from script text.
@@ -44,7 +49,7 @@ def parse_master_blocks(text: str) -> tuple[str, dict]:
 
     # 2. MASTER CHARACTER BLOCKS
     char_sec_pattern = re.compile(
-        r"(?:MASTER\s+CHARACTER\s*(?:BLOCKS?|PROMPTS?)?|CHARACTER\s+BLOCKS?)"
+        r"(?:MASTER\s+CHARACTER(?:\s*(?:&|AND)\s*(?:OBJECTS?|PROPS?))?\s*(?:BLOCKS?|PROMPTS?)?|CHARACTER\s+BLOCKS?)"
         r"(?:\s*\([^)]*\))?"
         r"(?:\s*:\s*|\s*\n[=\-\s]*\n|\s*\n)"
         r"(.*?)"
@@ -60,10 +65,15 @@ def parse_master_blocks(text: str) -> tuple[str, dict]:
             if not entry:
                 continue
 
+            # Strip leading markdown bold (**) from the whole entry line before matching
+            # e.g. "**RASHEED** — A South Asian man..." → "RASHEED — A South Asian man..."
+            entry_clean = re.sub(r"^\*{1,2}", "", entry).strip()
+            entry_clean = re.sub(r"\*{1,2}\s*(?=[—–\-:])", "", entry_clean).strip()
+
             # Case A: NAME (alias) — "desc" or NAME: "desc" or NAME - "desc"
             m_char = re.match(
-                r"^([^—\-\:\n\[\]]+?)(?:\s*\(([^)]+)\))?\s*(?:[—–\-:]|—)\s*[\"\']?(.*?)[\"\']?$",
-                entry, re.DOTALL
+                r"^([^—\-\:\n\[\]]+?)(?:\s*\(([^)]+)\))?\s*(?:[—–\-:]|—)\s*[\"\'']?(.*?)[\"\'']?$",
+                entry_clean, re.DOTALL
             )
             if m_char:
                 main_name = m_char.group(1).strip()
@@ -72,6 +82,25 @@ def parse_master_blocks(text: str) -> tuple[str, dict]:
                 if (desc.startswith('"') and desc.endswith('"')) or (desc.startswith("'") and desc.endswith("'")):
                     desc = desc[1:-1].strip()
                 desc = re.sub(r"\s+", " ", desc).strip()
+
+                # Strip any residual markdown bold/italic markers from the name
+                main_name = re.sub(r"^\*{1,2}|\*{1,2}$", "", main_name).strip()
+
+                # Skip entries that are clearly not character names:
+                #  - Too long (> 4 words usually means a sentence slipped in)
+                #  - Known non-character heading words
+                _NON_CHAR_KEYWORDS = {
+                    "ALT", "OPTIONS", "TITLE", "DESCRIPTION", "SEO", "TAGS",
+                    "CHAPTER", "SECTION", "BEAT", "NOTE", "STYLE", "FORMAT",
+                    "RUNTIME", "EXPORT", "DURATION", "CHANNEL", "YOUTUBE",
+                }
+                _name_words = main_name.split()
+                if not main_name or len(main_name) > 60:
+                    continue
+                if len(_name_words) > 4:
+                    continue
+                if any(w.upper() in _NON_CHAR_KEYWORDS for w in _name_words):
+                    continue
 
                 aliases = []
                 if alias_raw:
@@ -126,6 +155,58 @@ def parse_master_blocks(text: str) -> tuple[str, dict]:
     return master_style, character_blocks
 
 
+# Known structured prompt token keys (bracketed labels used inside PROMPT lines)
+_STRUCTURED_PROMPT_KEYS = [
+    "SUBJECTS", "SUBJECT", "CHARACTERS", "CHARACTER",
+    "ATTIRE", "WARDROBE", "COSTUME",
+    "CAMERA", "SHOT", "FRAMING",
+    "APERTURE", "DEPTH",
+    "LIGHTING", "LIGHT",
+    "COMPOSITION",
+    "FOREGROUND", "MIDGROUND", "BACKGROUND",
+    "ATMOSPHERE", "MOOD", "TONE",
+    "MOTION", "ACTION",
+    "SAFETY",
+]
+
+
+def parse_structured_prompt(prompt: str) -> dict:
+    """Parse a structured prompt that uses [KEY]: value notation into a dict.
+
+    Handles formats like:
+      [MASTER STYLE BLOCK]. [SUBJECTS]: foo. [CAMERA]: bar. ...
+
+    Returns a dict with:
+      'raw': original prompt text
+      'components': {KEY: value} for each [KEY]: token found
+      'has_structured_keys': bool
+    """
+    components = {}
+    if not prompt:
+        return {"raw": prompt, "components": {}, "has_structured_keys": False}
+
+    # Match [KEY]: value up to the next [KEY]: or end of string
+    # Also handle "[KEY]: value." (period-terminated) entries
+    pattern = re.compile(
+        r"\[([A-Z][A-Z0-9 _/]+?)\]\s*:?\s*(.*?)(?=\s*\[[A-Z][A-Z0-9 _/]+?\]|$)",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for m in pattern.finditer(prompt):
+        key = m.group(1).strip().upper()
+        val = m.group(2).strip().rstrip(". ")
+        # Only capture known semantic keys (skip [MASTER STYLE BLOCK] itself as a key)
+        known_upper = [k.upper() for k in _STRUCTURED_PROMPT_KEYS]
+        if key in known_upper or any(key.startswith(k) for k in known_upper):
+            if val:
+                components[key] = val
+
+    return {
+        "raw": prompt,
+        "components": components,
+        "has_structured_keys": bool(components),
+    }
+
+
 def enrich_prompt(
     prompt: str,
     script: str = "",
@@ -134,9 +215,10 @@ def enrich_prompt(
     character_blocks: dict = None,
     speaker: str = "",
 ) -> str:
-    """Enriches a prompt by embedding the master style block (word for word)
-    and any master character block(s) featured in the prompt/script/dialogue,
-    unless already present.
+    """Enriches a prompt by:
+    1. Substituting [MASTER STYLE BLOCK] placeholder with the actual master style text.
+    2. Substituting [CHARACTER_NAME] placeholders with character description blocks.
+    3. Embedding full master style + relevant character block(s) if not already present.
     """
     prompt = (prompt or "").strip()
     if not master_style and not character_blocks:
@@ -144,7 +226,28 @@ def enrich_prompt(
 
     character_blocks = character_blocks or {}
 
-    # Check if style block is already present in prompt
+    # ── Step 1: Resolve [MASTER STYLE BLOCK] placeholder ─────────────────────
+    # Replace literal [MASTER STYLE BLOCK] / [MASTER STYLE] token with the real text.
+    if master_style:
+        prompt = re.sub(
+            r"\[MASTER\s+STYLE(?:\s+BLOCK)?\]\.?",
+            master_style.rstrip(".") + ".",
+            prompt,
+            flags=re.IGNORECASE,
+        )
+
+    # ── Step 2: Resolve [CHARACTER_NAME] placeholders ─────────────────────────
+    # e.g. [RASHEED], [YAQUB] → the character's full description block.
+    # Only replace tokens whose entire content matches a known character key.
+    for ckey, cdata in character_blocks.items():
+        char_token_pattern = re.compile(
+            r"\[" + re.escape(cdata["name"]) + r"\]",
+            re.IGNORECASE,
+        )
+        if char_token_pattern.search(prompt):
+            prompt = char_token_pattern.sub(cdata["desc"], prompt)
+
+    # ── Step 3: Check if style block is already in the prompt (after subs) ────
     has_style = False
     if master_style:
         style_clean = re.sub(r"[^a-zA-Z0-9]+", "", master_style.lower())[:35]
@@ -152,7 +255,7 @@ def enrich_prompt(
         if style_clean and style_clean in prompt_clean:
             has_style = True
 
-    # Check which characters are featured and need embedding
+    # ── Step 4: Determine which characters still need embedding ───────────────
     combined_search_text = f"{prompt} {script} {dialogue} {speaker}"
     chars_to_add = []
     for ckey, cdata in character_blocks.items():
@@ -180,13 +283,15 @@ def enrich_prompt(
         else:
             char_block_str = "CHARACTERS:\n" + "\n".join(f"{c['name']} — {c['desc']}" for c in chars_to_add)
 
-    # If style is already present, just append characters reference if missing
+    # ── Step 5: Assemble final prompt ─────────────────────────────────────────
+    # If style already present (either verbatim or via placeholder substitution),
+    # just append missing character blocks.
     if has_style:
         if char_block_str:
             return f"{prompt}\n\n{char_block_str}"
         return prompt
 
-    # Style block not yet present: construct complete prompt with style first
+    # Style block not yet present: prepend it + characters before the scene desc.
     parts = []
     if master_style:
         parts.append(master_style)
@@ -305,6 +410,17 @@ def parse_input_file(filepath):
         m = re.search(rf"^{pat}:\s*(.+)$", text, re.IGNORECASE | re.MULTILINE)
         if m:
             metadata[key] = m.group(1).strip()
+
+    # ── Voice / Audio Profile ──────────────────────────────────────────────────
+    vp_match = re.search(r"\[(?:VOICE|AUDIO)_PROFILE\]\s*(.*?)\s*\[(?:VOICE|AUDIO)_PROFILE_END\]", text, re.IGNORECASE | re.DOTALL)
+    if not vp_match:
+        vp_match = re.search(r"^(?:VOICE_PROFILE|AUDIO_PROFILE):\s*(.*?)(?=\n[A-Z0-9_]+:|\n\[|\n###|\Z)", text, re.IGNORECASE | re.DOTALL | re.MULTILINE)
+    if not vp_match:
+        vp_match = re.search(r"(ADVANCED URDU CINEMATIC STORYTELLER\s*[—–-]\s*VOICE PROFILE.*?)(?=\n###|\n\[|\Z)", text, re.IGNORECASE | re.DOTALL)
+    if vp_match:
+        metadata["voice_profile"] = vp_match.group(1).strip()
+    else:
+        metadata["voice_profile"] = getattr(config, "VOICE_PROFILE_PROMPT", "")
 
     # ── Per-episode Google Flow video overrides ────────────────────────────────
     _flow_keys = {
@@ -536,8 +652,14 @@ def parse_input_file(filepath):
     #   CHAPTER N — Name   divider lines between beats (used for chapter grouping)
     # ══════════════════════════════════════════════════════════════════════════
 
+    # Beat header pattern handles several format variants:
+    #   Plain:    BEAT 1 | TYPE: VIDEO_CLIP (NARRATION) | DURATION: 8s
+    #   Markdown: **BEAT 1 | TYPE: VIDEO_CLIP (NARRATION) | DURATION: 8s**
+    #   Intro:    CHANNEL INTRO CARD | TYPE: VIDEO_CLIP | DURATION: 6s
+    #   Image:    BEAT 5 | TYPE: IMAGE
+    #   Markdown Image: **BEAT 5 | TYPE: IMAGE**
     _BEAT_HDR_RE = re.compile(
-        r"^(?:BEAT\s+(\d+)|CHANNEL\s+INTRO\s+CARD)\s*\|\s*TYPE:\s*([^|\n]+?)\s*\|\s*DURATION:\s*([^\n]+)",
+        r"^\*{0,2}(?:BEAT\s+(\d+)|CHANNEL\s+INTRO\s+CARD)\s*\|\s*TYPE:\s*([^|\n*]+?)(?:\s*\|\s*DURATION:\s*([^\n*\r]+?))?\s*\*{0,2}\s*$",
         re.IGNORECASE | re.MULTILINE,
     )
     _beat_matches = list(_BEAT_HDR_RE.finditer(text))
@@ -578,8 +700,12 @@ def parse_input_file(filepath):
 
         # Build (beat_num_str, chapter_name) lookup by finding which CHAPTER
         # divider precedes each beat in the document.
+        # Handles both plain and markdown-header variants:
+        #   CHAPTER 3 — KHAZANA MILTA HAI
+        #   ### CHAPTER 3 — KHAZANA MILTA HAI
+        #   ======= CHAPTER 3 — ... ======= (inside === divider blocks)
         _chap_dividers = list(re.finditer(
-            r"^CHAPTER\s+(\d+)\s*[-–—]\s*([^\n(]+)",
+            r"^(?:[#=\s]*)?CHAPTER\s+(\d+)\s*[-–—]\s*([^\n(#=]+)",
             text, re.IGNORECASE | re.MULTILINE
         ))
 
@@ -602,7 +728,7 @@ def parse_input_file(filepath):
             _full_hdr  = _bm.group(0)
             _beat_num  = _bm.group(1)   # None for CHANNEL INTRO CARD
             _type_raw  = _bm.group(2).strip()
-            _dur_raw   = _bm.group(3).strip()
+            _dur_raw   = _bm.group(3).strip() if _bm.group(3) else ""
 
             # Determine beat number string
             if _beat_num is None:
@@ -680,17 +806,21 @@ def parse_input_file(filepath):
             _timestamp = f"{_ts_m}:{_ts_s:02d}"
             _accumulated += _clip_sec
 
+            # Parse structured prompt components [KEY]: value
+            _prompt_components = parse_structured_prompt(_prompt_val)
+
             _beat_img = {
                 "number":     _num_str,
                 "media_type": _media_type,
+                "beat_type":  _type_core,   # e.g. VIDEO_CLIP, IMAGE, DIALOGUE_CLIP
+                "beat_type_full": _type_raw, # original with parenthetical e.g. VIDEO_CLIP (NARRATION)
                 "script":     _script_val,
                 "prompt":     _prompt_val,
+                "prompt_components": _prompt_components["components"],
+                "has_structured_prompt": _prompt_components["has_structured_keys"],
                 "clip_seconds": _clip_sec,
                 "timestamp":  _timestamp,
                 "id":         f"{_num_str}_{_timestamp.replace(':', '-')}",
-                # Store original type string so downstream can distinguish
-                # DIALOGUE_CLIP from VIDEO_CLIP if needed
-                "beat_type":  _type_core,
                 "speaker":    _speaker,
             }
 
@@ -722,7 +852,7 @@ def parse_input_file(filepath):
         # beat blocks, not narration prose).  Replace those empty bodies here.
         if _chap_dividers:
             # Map each chapter divider to the beats whose headers fall between
-            # this divider and the next.
+            # this divider and the next. Same regex as above for consistency.
             _chap_beat_scripts: dict[str, list] = {}
             _chap_order = []
             for _ci, _cm in enumerate(_chap_dividers):
@@ -979,11 +1109,14 @@ def parse_input_file(filepath):
         images = _beat_images
 
     # ── Master Blocks Prompt Enrichment ────────────────────────────────────────
-    # Embed master style block (word-for-word in every prompt) and master character
-    # block(s) into every prompt that features that character, unless already present.
+    # For each beat:
+    #  1. Substitute [MASTER STYLE BLOCK] placeholder → actual style text.
+    #  2. Substitute [CHARACTER_NAME] placeholders → character desc.
+    #  3. Embed full master style + character blocks if not already present.
+    #  4. Re-parse structured components from the enriched prompt.
     if master_style or master_character_blocks:
         for img in images:
-            img["prompt"] = enrich_prompt(
+            enriched = enrich_prompt(
                 prompt=img.get("prompt", ""),
                 script=img.get("script", ""),
                 dialogue=img.get("dialogue", ""),
@@ -991,6 +1124,11 @@ def parse_input_file(filepath):
                 character_blocks=master_character_blocks,
                 speaker=img.get("speaker", ""),
             )
+            img["prompt"] = enriched
+            # Re-parse structured keys from the final enriched prompt
+            parsed_struct = parse_structured_prompt(enriched)
+            img["prompt_components"] = parsed_struct["components"]
+            img["has_structured_prompt"] = parsed_struct["has_structured_keys"]
             img["master_style"] = master_style
             img["master_character_blocks"] = master_character_blocks
 

@@ -179,6 +179,63 @@ st.markdown(
 st.markdown(CSS, unsafe_allow_html=True)
 
 
+def sync_input_package(filepath: str | None = None) -> bool:
+    """Parse and sync an input package file into session state."""
+    target = filepath or st.session_state.get("input_file_path")
+    if not target or not Path(target).exists():
+        tmp = config.PROJECT_ROOT / "templates" / "_uploaded_input.txt"
+        if tmp.exists():
+            target = str(tmp)
+    if target and Path(target).exists():
+        try:
+            ch, im, meta = parse_input_file(target)
+            st.session_state.update(
+                chapters=ch,
+                images=im,
+                metadata=meta,
+                input_file_path=target,
+                parsed=True,
+            )
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def get_discovered_episodes():
+    """Scan config.OUTPUT_DIR for existing episodes and their runtime status."""
+    episodes = []
+    if not config.OUTPUT_DIR.exists():
+        return episodes
+    for ch_dir in config.OUTPUT_DIR.iterdir():
+        if not ch_dir.is_dir():
+            continue
+        for ep_dir in ch_dir.iterdir():
+            if not ep_dir.is_dir() or not ep_dir.name.startswith("ep"):
+                continue
+            pid = agent_already_running(ep_dir)
+            has_plan = (ep_dir / "edit_plan.json").exists()
+            has_approved = (ep_dir / "edit_plan_approved.json").exists()
+            log_p = ep_dir / "agent_log.txt"
+            status = get_status_summary(log_p, ep_dir / "edit_plan.json", ep_dir / "edit_plan_approved.json") if log_p.exists() else {}
+            episodes.append({
+                "channel_dir": ch_dir.name,
+                "folder_name": ep_dir.name,
+                "episode": ep_dir.name[2:].replace("_short", ""),
+                "format": "shorts" if "_short" in ep_dir.name else "video",
+                "path": ep_dir,
+                "pid": pid,
+                "has_plan": has_plan,
+                "has_approved": has_approved,
+                "status_state": status.get("state", "idle"),
+                "status_emoji": status.get("emoji", "📁"),
+                "headline": status.get("headline", ""),
+                "mtime": ep_dir.stat().st_mtime,
+            })
+    episodes.sort(key=lambda x: (x["pid"] is not None, x["mtime"]), reverse=True)
+    return episodes
+
+
 # ── Helper: State Initializer ──
 def init():
     defaults = {
@@ -193,6 +250,19 @@ def init():
     }
     for k, v in defaults.items():
         st.session_state.setdefault(k, v)
+
+    # 1. If session has no parsed data, attempt to auto-restore from uploaded file
+    if not st.session_state.parsed or not st.session_state.images:
+        sync_input_package()
+    # 2. If already parsed, but file on disk has more beats (e.g. parser was updated)
+    elif st.session_state.input_file_path and Path(st.session_state.input_file_path).exists():
+        try:
+            ch, im, meta = parse_input_file(st.session_state.input_file_path)
+            if len(im) > len(st.session_state.images):
+                st.session_state.update(chapters=ch, images=im, metadata=meta)
+        except Exception:
+            pass
+
 init()
 
 def ep_root():
@@ -267,6 +337,69 @@ with st.sidebar:
         help="Wait time between firing prompts to avoid server rate limits."
     )
 
+    discovered_eps = get_discovered_episodes()
+    if discovered_eps:
+        st.markdown("<hr style='border-color:rgba(255,255,255,0.05); margin: 1rem 0 0.5rem 0;'>", unsafe_allow_html=True)
+        st.markdown("<span class='sidebar-section-title'><i class='fa-solid fa-folder-tree'></i> Episode Workspace</span>", unsafe_allow_html=True)
+
+        current_ep = (st.session_state.metadata or {}).get("episode", "")
+        ep_options = []
+        default_idx = 0
+        for idx, ep_info in enumerate(discovered_eps):
+            tag = ""
+            if ep_info["pid"]:
+                tag = f" 🟢 Live (PID {ep_info['pid']})"
+            elif ep_info["has_plan"] and not ep_info["has_approved"]:
+                tag = " ⏸️ Needs Approval"
+            elif ep_info["status_state"] == "done":
+                tag = " ✅ Done"
+            label = f"{ep_info['channel_dir']}/{ep_info['folder_name']}{tag}"
+            ep_options.append((label, ep_info))
+            if ep_info["episode"] == current_ep:
+                default_idx = idx
+
+        sel_label, sel_info = st.selectbox(
+            "Active Episode Folder",
+            ep_options,
+            index=default_idx,
+            format_func=lambda x: x[0],
+            help="Select an existing episode to inspect progress, approve EditPlan, or view media gallery."
+        )
+
+        col_s1, col_s2 = st.columns([1, 1])
+        with col_s1:
+            if st.button("🔄 Sync Disk", use_container_width=True, help="Re-sync current episode with files on disk"):
+                sync_input_package()
+                st.toast("Synced with disk!", icon="🔄")
+                st.rerun()
+
+        # Handle user switching to another episode
+        if sel_info["episode"] != current_ep:
+            tmp_f = config.PROJECT_ROOT / "templates" / "_uploaded_input.txt"
+            matched = False
+            if tmp_f.exists():
+                try:
+                    ch, im, meta = parse_input_file(str(tmp_f))
+                    if meta.get("episode") == sel_info["episode"]:
+                        st.session_state.update(
+                            chapters=ch,
+                            images=im,
+                            metadata=meta,
+                            input_file_path=str(tmp_f),
+                            parsed=True,
+                        )
+                        matched = True
+                except Exception:
+                    pass
+            if not matched:
+                st.session_state.metadata = {
+                    "episode": sel_info["episode"],
+                    "channel_dir": sel_info["channel_dir"],
+                    "format": sel_info["format"],
+                }
+                st.session_state.parsed = True
+            st.rerun()
+
     if st.session_state.parsed:
         st.markdown("<hr style='border-color:rgba(255,255,255,0.05); margin: 1rem 0 0.5rem 0;'>", unsafe_allow_html=True)
         st.markdown("<span class='sidebar-section-title'><i class='fa-solid fa-chart-bar'></i> Package Metrics</span>", unsafe_allow_html=True)
@@ -299,6 +432,27 @@ st.markdown("""
   <p class='hero-subtitle'>Automated Video Production Pipeline &mdash; Generates rich narration voiceovers and high-fidelity visual scenes in parallel.</p>
 </div>
 """, unsafe_allow_html=True)
+
+# ── Alert: Active Episode Awaiting Approval ──
+if st.session_state.parsed:
+    _root, _ep = ep_root()
+    _log_p = _root / "agent_log.txt"
+    _plan_p = _root / "edit_plan.json"
+    _appr_p = _root / "edit_plan_approved.json"
+    _top_status = get_status_summary(_log_p, _plan_p, _appr_p) if _log_p.exists() or _plan_p.exists() else {}
+    if _top_status.get("state") == "paused":
+        st.markdown(
+            f"""<div class='alert-card paused' style='margin-bottom: 1.2rem; display: flex; align-items: center; gap: 12px;'>
+                <i class='fa-solid fa-circle-pause' style='font-size: 1.5rem; color: #fbbf24;'></i>
+                <div style='flex: 1;'>
+                    <b style='color: #fbbf24; font-size: 1rem;'>Episode ep{_ep} is Paused &mdash; Senior Editor EditPlan is Awaiting Approval!</b>
+                    <div style='color: #cbd5e1; font-size: 0.86rem; margin-top: 2px;'>
+                        The background agent is currently waiting for your review. Switch to the <b>Run Pipeline</b> tab below to review and approve the checklist.
+                    </div>
+                </div>
+            </div>""",
+            unsafe_allow_html=True,
+        )
 
 tab_upload, tab_run, tab_results = st.tabs([
     "\u2009\u2009Upload & Parse",
@@ -360,12 +514,18 @@ with tab_upload:
     if st.session_state.parsed:
         meta = st.session_state.metadata
         st.markdown("<br>", unsafe_allow_html=True)
-        cols = st.columns(4)
+        _beats      = st.session_state.images
+        _vid_count  = sum(1 for b in _beats if b.get("media_type") == "video")
+        _img_count  = sum(1 for b in _beats if b.get("media_type") == "image")
+        _has_master = bool(meta.get("master_style"))
+        cols = st.columns(5)
         cards = [
-            ("blue",   len(st.session_state.chapters), "Chapters Loaded",  "fa-solid fa-scroll"),
-            ("green",  len(st.session_state.images),   "Image Prompts",    "fa-solid fa-image"),
-            ("purple", config.VOICE_NAME,               "Voice Engine",     "fa-solid fa-waveform-lines"),
-            ("amber",  f"ep{meta.get('episode','?')}",  "Episode",          "fa-solid fa-clapperboard"),
+            ("blue",   len(st.session_state.chapters),  "Chapters",        "fa-solid fa-scroll"),
+            ("green",  _vid_count,                       "Video Clips",     "fa-solid fa-video"),
+            ("amber",  _img_count,                       "Image Stills",    "fa-solid fa-image"),
+            ("purple", config.VOICE_NAME,                "Voice Engine",    "fa-solid fa-waveform-lines"),
+            ("green" if _has_master else "amber",
+             "YES" if _has_master else "NO",             "Master Style",    "fa-solid fa-palette"),
         ]
         for col, (cls, val, label, icon) in zip(cols, cards):
             col.markdown(
@@ -401,21 +561,76 @@ with tab_upload:
                 </div>
                 """, unsafe_allow_html=True)
         with col2:
-            st.markdown(f"<h3 style='color:#f1f5f9; font-weight:700; margin-bottom:0.8rem;'><i class='fa-solid fa-image' style='color:#3b82f6; margin-right:8px;'></i>Visual Prompts ({len(st.session_state.images)})</h3>", unsafe_allow_html=True)
+            st.markdown(f"<h3 style='color:#f1f5f9; font-weight:700; margin-bottom:0.8rem;'><i class='fa-solid fa-image' style='color:#3b82f6; margin-right:8px;'></i>Visual Beats ({len(st.session_state.images)})</h3>", unsafe_allow_html=True)
+
+            # Count helpers
+            _vid_beats  = sum(1 for b in st.session_state.images if b.get("media_type") == "video")
+            _img_beats  = sum(1 for b in st.session_state.images if b.get("media_type") == "image")
+            st.caption(f"🎬 {_vid_beats} video clips &nbsp;&nbsp;|&nbsp;&nbsp; 🖼️ {_img_beats} image stills")
+
             for im in st.session_state.images:
-                is_vid = im.get("media_type") == "video"
-                icon   = "fa-solid fa-video" if is_vid else "fa-solid fa-camera"
-                label  = im.get("clip_label") or im.get("number", "?")
-                kind   = "Clip" if is_vid else "Prompt"
-                st.markdown(f"""
-                <div class="preview-card prompt-card">
-                    <div class="preview-card-header">
-                        <span class="preview-card-title"><i class="{icon}" style="color:#60a5fa; margin-right:5px;"></i>{kind} {label}</span>
-                        <span class="preview-card-meta"><i class="fa-solid fa-clock" style="margin-right:3px;"></i>{im.get('timestamp', '?')}</span>
-                    </div>
-                    <div class="preview-card-text">{im.get('prompt', '')[:220]}&hellip;</div>
-                </div>
-                """, unsafe_allow_html=True)
+                is_vid      = im.get("media_type") == "video"
+                beat_type   = im.get("beat_type", "IMAGE")
+                beat_full   = im.get("beat_type_full", beat_type)
+                label       = im.get("clip_label") or im.get("number", "?")
+                script_line = im.get("script", "")
+                components  = im.get("prompt_components", {})
+                has_struct  = im.get("has_structured_prompt", False)
+
+                # Beat type badge colour
+                if is_vid:
+                    badge_bg, badge_fg = "#1d4ed8", "#93c5fd"
+                    badge_icon = "fa-video"
+                    kind = "Video Clip"
+                else:
+                    badge_bg, badge_fg = "#065f46", "#6ee7b7"
+                    badge_icon = "fa-image"
+                    kind = "Image"
+
+                # Compact header with type badge
+                st.markdown(
+                    f"""<div class="preview-card prompt-card" style="margin-bottom:6px;">
+                        <div class="preview-card-header" style="flex-wrap:wrap; gap:4px;">
+                            <span class="preview-card-title">
+                                <i class="fa-solid {badge_icon}" style="color:{badge_fg}; margin-right:5px;"></i>
+                                Beat {label} &nbsp;
+                                <span style="background:{badge_bg}; color:{badge_fg}; font-size:0.68rem;
+                                             padding:2px 7px; border-radius:10px; font-weight:700;
+                                             white-space:nowrap;">{beat_type}</span>
+                            </span>
+                            <span class="preview-card-meta">
+                                <i class="fa-solid fa-clock" style="margin-right:3px;"></i>{im.get('timestamp', '?')}
+                                &nbsp;·&nbsp;{im.get('clip_seconds', '?')}s
+                            </span>
+                        </div>
+                        {f'<div class="preview-card-text" style="font-style:italic; color:#94a3b8; font-size:0.8rem; padding:4px 0 2px 0;">&ldquo;{script_line[:120]}&hellip;&rdquo;</div>' if script_line else ''}
+                        <div class="preview-card-text">{im.get('prompt', '')[:180]}&hellip;</div>
+                    </div>""",
+                    unsafe_allow_html=True
+                )
+
+                # If the beat has structured prompt keys, show them as an expander
+                if has_struct and components:
+                    with st.expander(f"🔍 Prompt layers — Beat {label}", expanded=False):
+                        _key_icons = {
+                            "SUBJECTS": "👤", "SUBJECT": "👤", "CHARACTERS": "👤", "CHARACTER": "👤",
+                            "CAMERA": "📷", "SHOT": "📷", "FRAMING": "📷",
+                            "APERTURE": "🔆", "DEPTH": "🔆",
+                            "LIGHTING": "💡", "LIGHT": "💡",
+                            "COMPOSITION": "📐",
+                            "FOREGROUND": "🌿", "MIDGROUND": "🏞️", "BACKGROUND": "🌄",
+                            "ATMOSPHERE": "🌫️", "MOOD": "🎭", "TONE": "🎨",
+                            "ATTIRE": "👘", "WARDROBE": "👘", "COSTUME": "👘",
+                            "SAFETY": "🛡️",
+                        }
+                        _col_a, _col_b = st.columns(2)
+                        items = list(components.items())
+                        for idx, (k, v) in enumerate(items):
+                            icon = _key_icons.get(k.upper(), "📌")
+                            target_col = _col_a if idx % 2 == 0 else _col_b
+                            target_col.markdown(
+                                f"**{icon} {k.title()}**  \n{v[:120]}{'…' if len(v) > 120 else ''}",
+                            )
     else:
         empty_state("fa-solid fa-folder-open", "No input package loaded", "Upload a master input text file or specify a file path above to parse chapters and image prompts.")
 
